@@ -94,6 +94,10 @@
             <div class="ver-list small" id="launchWorlds"><div class="empty">—</div></div>
 
             <div class="launch-actions">
+              <label class="ny-row" title="进游戏自动启用：红金界面 + 贴福门 + 新年灯笼">
+                <span class="ny-label"><input type="checkbox" id="nyPack" /> 元旦资源包</span>
+                <span class="ny-state" id="nyState">读取中…</span>
+              </label>
               <button class="primary launch-big" id="btnLaunchBig">启动游戏</button>
               <div class="mini-actions">
                 <button class="ghost" id="btnVerSettings">版本设置</button>
@@ -318,9 +322,11 @@
                 <option value="neoforge">NeoForge</option>
               </select>
               <select id="marketWorld" class="input compact" hidden></select>
+              <select id="marketTarget" class="input" title="装到哪个文件夹" style="max-width:280px"></select>
               <button class="primary" id="btnMarketSearch">搜索</button>
             </div>
             <div class="market-hint muted" id="marketHint"></div>
+            <div class="market-hint muted" id="marketTargetHint"></div>
             <div id="marketList" class="market-list"><div class="empty">加载中…</div></div>
             <div class="market-foot muted" id="marketFoot"></div>
           </div>
