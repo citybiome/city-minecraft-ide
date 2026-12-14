@@ -1,4 +1,4 @@
-const $ = (sel, root = document) => root.querySelector(sel);
+﻿const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
 /* ---------------- 错误捕获：任何前端异常都送到后端 + 顶部红条 ---------------- */
@@ -465,16 +465,19 @@ function openSettings() {
     <label class="field"><span>默认玩家名（离线模式）</span><input id="setUser" class="input" value="${localStorage.getItem("username") || "Steve"}"></label>
     <label class="field"><span>最大内存 (MB)</span><input id="setMem" class="input" value="${localStorage.getItem("mem") || "4096"}"></label>
     <label class="check" style="margin:6px 0 14px"><input type="checkbox" id="setMirror" ${mirrorOn ? "checked" : ""} /> 下载优先用国内镜像（BMCLAPI）</label>
+    <label class="check" style="margin:-6px 0 14px"><input type="checkbox" id="setNewYear" ${(state.newyear && state.newyear.enabled) !== false ? "checked" : ""} /> 进游戏自动启用「元旦资源包」（红金界面 + 贴福门 + 新年灯笼）</label>
     <label class="field"><span>更新源（GitHub 用户名/仓库）</span><input id="setRepo" class="input" placeholder="例如: yourname/city-minecraft-ide" value="${(state.config && state.config.update_repo) || ""}"></label>
+    <label class="field"><span>国内镜像（Gitee 用户名/仓库，可留空）</span><input id="setMirrorRepo" class="input" placeholder="例如: yourname/city-minecraft-ide" value="${(state.config && state.config.update_mirror) || ""}"></label>
     <div class="row-gap" style="margin:0 0 14px">
       <button class="ghost" id="setCheckUpdate">检查更新</button>
-      <span class="muted" id="setUpdateMsg">当前版本 ${(state.config && state.config.app_version) || "1.0.0"}</span>
+      <span class="muted" id="setUpdateMsg">当前版本 ${state.version || "1.shot1.0"}</span>
     </div>
     <button class="primary wide" id="setSave">保存</button>`;
   $("#modal").hidden = false;
   $("#setCheckUpdate").addEventListener("click", async () => {
     const repo = $("#setRepo").value.trim();
-    if (repo) await post("/api/config", { update_repo: repo });
+    const mirror = $("#setMirrorRepo").value.trim();
+    if (repo || mirror) await post("/api/config", { update_repo: repo, update_mirror: mirror });
     $("#setUpdateMsg").textContent = "检查中…";
     const res = await post("/api/update/check", { repo });
     if (!res || !res.ok) { $("#setUpdateMsg").textContent = res ? res.error : "检查失败"; return; }
@@ -482,7 +485,7 @@ function openSettings() {
       $("#modal").hidden = true;
       showUpdateDialog(res);
     } else {
-      $("#setUpdateMsg").textContent = `已是最新版 ${res.current}`;
+      $("#setUpdateMsg").textContent = `已是最新版 ${res.current}（来自 ${res.source === "gitee" ? "Gitee 镜像" : "GitHub"}）`;
     }
   });
   $("#setSave").addEventListener("click", async () => {
@@ -491,8 +494,14 @@ function openSettings() {
     await post("/api/config", {
       minecraft_dir: $("#setMc").value,
       mirror_first: $("#setMirror").checked,
-      update_repo: $("#setRepo").value.trim()
+      update_repo: $("#setRepo").value.trim(),
+      update_mirror: ($("#setMirrorRepo").value || "").trim()
     });
+    const nyOn = $("#setNewYear").checked;
+    if (!state.newyear || nyOn !== state.newyear.enabled) {
+      const r = await post("/api/newyear", { enabled: nyOn });
+      if (r && r.ok) { state.newyear = { enabled: nyOn, installed: r.installed }; syncNewYear(); }
+    }
     $("#modal").hidden = true;
     boot();
   });
@@ -544,7 +553,7 @@ async function boot() {
       "这个版本现在只有 json，没有 client.jar。\n\n现在下载吗？下载完再点一次「启动游戏」就直接开。",
       "现在下载", "取消"), 1200);
   }
-  api("/api/state").then((st) => { $("#mcPath").textContent = st.minecraftDir; state.config = st.config || {}; }).catch(() => {});
+  api("/api/state").then((st) => { $("#mcPath").textContent = st.minecraftDir; state.config = st.config || {}; state.newyear = st.newyear; syncNewYear(); }).catch(() => {});
   loadTheme();
   setTimeout(() => checkUpdate(true), 2500);
   loadVersions().then(() => {
@@ -867,7 +876,11 @@ function switchCategory(cat, forceOpen) {
   $("#marketHint").textContent = CAT_LABEL[cat] + " → " + CAT_HINT[cat];
   $("#marketQuery").value = "";
   if (cat === "datapack") loadWorlds();
-  loadMarket(true);
+  if (["mod", "resourcepack", "shader"].includes(cat)) {
+    loadTargets().then(() => { syncTargetFilters(); loadMarket(true); });
+  } else {
+    loadMarket(true);
+  }
 }
 
 async function loadWorlds() {
@@ -1027,6 +1040,71 @@ let marketTotal = 0;
 let marketLoading = false;
 const MARKET_CAP = 2000;
 
+/* ---------------- 下载目标目录（版本优先侦测） ---------------- */
+let marketTargets = null;
+let marketTargetCur = null;
+
+const LOADER_KEYS = { fabric: "fabric", quilt: "quilt", forge: "forge", neoforge: "neoforge" };
+
+function targetById(vid) {
+  if (!marketTargets) return null;
+  return marketTargets.find((t) => t.vid === (vid || "")) || marketTargets[0] || null;
+}
+
+async function loadTargets() {
+  if (marketTargets) return marketTargets;
+  try {
+    const d = await api("/api/mods/targets");
+    marketTargets = d.targets || [];
+  } catch {
+    marketTargets = [];
+  }
+  const sel = $("#marketTarget");
+  if (sel) {
+    sel.innerHTML = marketTargets.length
+      ? marketTargets.map((t) => `<option value="${t.vid}">${t.label}</option>`).join("")
+      : '<option value="">（没扫到版本）</option>';
+    // 优先：启动页选中的版本 → 第一个隔离版本 → 全局
+    const prefer = (state && state.selected) || launchVer || "";
+    const pick = marketTargets.find((t) => t.vid === prefer && t.vid) || marketTargets.find((t) => t.vid) || marketTargets[0];
+    if (pick) {
+      sel.value = pick.vid;
+      marketTargetCur = pick;
+    }
+    sel.onchange = () => {
+      marketTargetCur = targetById(sel.value);
+      syncTargetFilters();
+      loadMarket(true);
+    };
+  }
+  return marketTargets;
+}
+
+function syncTargetFilters() {
+  const t = marketTargetCur;
+  const hint = $("#marketTargetHint");
+  if (!t) { if (hint) hint.textContent = ""; return; }
+  // 版本、加载器跟着目录走（玩家选的版本优先）
+  if (t.game) {
+    $("#marketMc").value = t.game;
+    const le = LOADER_KEYS[(t.loader || "").toLowerCase()];
+    if (! $("#marketLoader").hidden) $("#marketLoader").value = le || "";
+  } else {
+    // 全局 mods：不限版本和加载器
+    $("#marketMc").value = "";
+    if (! $("#marketLoader").hidden) $("#marketLoader").value = "";
+  }
+  if (hint) {
+    hint.innerHTML = `装到 <code>${t.dir}</code>` +
+      (t.isolated ? ' <span class="badge ok" style="font-size:10px">版本隔离</span>' : "") +
+      (t.game ? ` · 侦测到游戏版本 <b>${t.game}</b>${t.loader ? " / " + t.loader : ""}` : "");
+  }
+}
+
+function currentTarget() {
+  return marketTargetCur || targetById(($("#marketTarget") || {}).value);
+}
+
 async function loadMarket(reset = true) {
   if (marketLoading) return;
   const box = $("#marketList");
@@ -1080,7 +1158,7 @@ function appendHits(hits) {
       <div class="mi-body">
         <div class="mi-head"><div class="mi-title">${h.title}</div><div class="mi-dl">${fmtNum(h.downloads)}</div></div>
         <div class="mi-desc">${h.description || ""}</div>
-        <div class="mi-foot"><span class="muted">${h.author || ""}</span><button class="primary tiny-btn">安装</button></div>
+        <div class="mi-foot"><span class="muted">${h.author || ""}${(h.versions && h.versions.length) ? " · " + h.versions.slice(-1)[0] : ""}${(h.loaders && h.loaders.length) ? " · " + h.loaders.join("/") : ""}</span><button class="primary tiny-btn">安装</button></div>
       </div>`;
     row.querySelector("button").onclick = (e) => { e.stopPropagation(); installMarket(h, e.target); };
     row.querySelector(".mi-icon")?.addEventListener("click", () => openProject(h));
@@ -1127,16 +1205,20 @@ async function openProject(hit) {
       ${gallery.length ? `<div class="proj-preview"><img id="shotMain" src="${gallery[0].url}" alt=""></div>
       <div class="shot-strip" id="shotStrip">${shots}</div>` : ""}
       <div class="proj-actions">
-        <button class="primary" id="btnProjInstall">安装到 ${CAT_LABEL[marketType] || "本地"}</button>
+        <button class="primary" id="btnProjInstall">安装推荐版本</button>
+        <button class="ghost" id="btnProjRefreshVer">刷新版本列表</button>
       </div>
+      <div class="proj-versions" id="projVersions"><div class="empty">读取版本列表…</div></div>
     </div>`;
   $("#btnProjInstall").onclick = async (e) => {
     e.target.disabled = true;
     e.target.textContent = "安装中…";
     await installMarketId(hit, e.target);
     e.target.disabled = false;
-    e.target.textContent = "安装";
+    e.target.textContent = "安装推荐版本";
   };
+  loadProjectVersions(hit.id);
+  $("#btnProjRefreshVer").onclick = () => loadProjectVersions(hit.id, true);
   $$(".shot-thumb").forEach((img) => {
     img.onclick = () => {
       $("#shotMain").src = img.src;
@@ -1146,19 +1228,107 @@ async function openProject(hit) {
   });
 }
 
+let projVerCache = {};
+
+function verChips(list) {
+  const arr = list || [];
+  const head = arr.slice(0, 4).map((v) => `<span class="ver-chip">${v}</span>`).join("");
+  const more = arr.length > 4 ? `<span class="ver-chip more">+${arr.length - 4}</span>` : "";
+  return head + more || '<span class="muted">未标注</span>';
+}
+
+async function loadProjectVersions(pid, force) {
+  const box = $("#projVersions");
+  if (!box) return;
+  const tg = currentTarget();
+  const mc = tg && tg.game ? tg.game : ($("#marketMc").value || "").trim();
+  const loader = tg && tg.loader ? (LOADER_KEYS[(tg.loader || "").toLowerCase()] || "") : ($("#marketLoader").hidden ? "" : $("#marketLoader").value);
+  const key = `${pid}|${mc}|${loader}`;
+  box.innerHTML = '<div class="empty">读取版本列表…</div>';
+  let data = projVerCache[key];
+  if (!data || force) {
+    try {
+      data = await api(`/api/modrinth/versions?id=${encodeURIComponent(pid)}&mc=${encodeURIComponent(mc)}&loader=${encodeURIComponent(loader)}`);
+      projVerCache[key] = data;
+    } catch (e) {
+      box.innerHTML = `<div class="empty">读不到版本列表：${e.message}</div>`;
+      return;
+    }
+  }
+  if (!data.ok) { box.innerHTML = `<div class="empty">${data.error}</div>`; return; }
+  const list = data.versions || [];
+  if (!list.length) { box.innerHTML = '<div class="empty">这个项目没有可下载的文件</div>'; return; }
+
+  const matched = list.filter((v) => v.match).length;
+  const head = `<div class="pv-head">
+      <div class="pv-head-line">
+        <b>版本</b>
+        <span class="muted">${mc ? "目标 " + mc : "不限游戏版本"}${loader ? " / " + loader : ""} · 共 ${list.length} 个 · 匹配 ${matched} 个</span>
+      </div>
+      ${matched ? `<div class="pv-head-sub muted">绿色的是能直接装到当前目标的，往下滑看历史版本</div>`
+                : `<div class="pv-head-sub warn">没有完全匹配 ${mc || "当前目标"} 的版本，下面按发布时间排</div>`}
+    </div>`;
+  const rows = list.map((v, i) => {
+    const badge = v.match
+      ? '<span class="badge ok" style="font-size:10px">适配当前目标</span>'
+      : '<span class="badge off" style="font-size:10px">不匹配</span>';
+    const lds = (v.loaders || []).map((x) => `<span class="ver-chip">${x}</span>`).join("");
+    return `<div class="pv-row${v.match ? " match" : ""}">
+      <div class="pv-main">
+        <div class="pv-title">${v.version || v.name} ${badge}</div>
+        <div class="pv-sub">游戏版本 ${verChips(v.game_versions)} ${lds}</div>
+        <div class="pv-sub muted">${v.date || ""} · ${fmtNum(v.downloads)} 下载 · ${(v.size / 1024).toFixed(0)} KB · ${v.filename || ""}</div>
+        ${v.changelog ? `<details class="pv-log"><summary>更新说明</summary><pre>${v.changelog}</pre></details>` : ""}
+      </div>
+      <button class="ghost tiny-btn" data-i="${i}">装这个</button>
+    </div>`;
+  }).join("");
+  box.innerHTML = head + rows;
+  box.querySelectorAll("button[data-i]").forEach((b) => {
+    b.onclick = async () => {
+      const v = list[Number(b.dataset.i)];
+      b.disabled = true;
+      b.textContent = "装中…";
+      const r = await post("/api/modrinth/install", {
+        id: pid, type: marketType, version_id: v.id,
+        mc: mc, loader: loader,
+        slug: "",
+        world: $("#marketWorld").hidden ? "" : $("#marketWorld").value,
+        target: tg ? tg.vid : "",
+        dir: tg && tg.vid ? "" : (tg ? tg.dir : ""),
+      });
+      b.disabled = false;
+      b.textContent = "装这个";
+      if (!r.ok) { await uiAlert("安装失败", r.error); return; }
+      const fname = (r.path || "").split(/[\\/]/).pop();
+      if (r.warn) { await uiAlert("可能不生效", r.warn + "\n\n文件：" + fname); return; }
+      setStatus(`已装 ${v.version} → ${r.dir}`, "ok");
+    };
+  });
+}
+
 async function installMarketId(hit, btn) {
+  const tg = currentTarget();
   const res = await post("/api/modrinth/install", {
     id: hit.id, type: marketType,
     mc: $("#marketMc").value.trim(),
     loader: $("#marketLoader").hidden ? "" : $("#marketLoader").value,
     slug: hit.slug,
     world: $("#marketWorld").hidden ? "" : $("#marketWorld").value,
+    target: tg ? tg.vid : "",
+    dir: tg && tg.vid ? "" : (tg ? tg.dir : ""),
   });
   if (!res.ok) {
     uiAlert("安装失败", res.error);
     return;
   }
-  setStatus(`已安装：${res.folder ? res.folder + "/" : ""}${(res.path || res.instance || "").split(/[\\/]/).pop()}`, "ok");
+  const fname = (res.path || res.instance || "").split(/[\\/]/).pop();
+  if (res.warn) {
+    setStatus(res.warn, "err");
+    await uiAlert("装是装进去了，但可能不生效", `${res.warn}\n\n文件：${fname}\n目录：${res.dir || ""}`);
+    return;
+  }
+  setStatus(`已装到 ${res.dir || ""}\\${fname}`, "ok");
 }
 
 function updateMarketFoot(q) {
@@ -1175,12 +1345,15 @@ function updateMarketFoot(q) {
 async function installMarket(hit, btn) {
   btn.disabled = true;
   btn.textContent = "安装中…";
+  const tg = currentTarget();
   const res = await post("/api/modrinth/install", {
     id: hit.id, type: marketType,
     mc: $("#marketMc").value.trim(),
     loader: $("#marketLoader").hidden ? "" : $("#marketLoader").value,
     slug: hit.slug,
     world: $("#marketWorld").hidden ? "" : $("#marketWorld").value,
+    target: tg ? tg.vid : "",
+    dir: tg && tg.vid ? "" : (tg ? tg.dir : ""),
   });
   btn.disabled = false;
   btn.textContent = "安装";
@@ -1342,7 +1515,7 @@ function showUpdateDialog(u) {
           </div>
         </div>
         ${u.notes ? `<div class="upd-notes">${escapeHtml(u.notes)}</div>` : ""}
-        ${u.asset ? `<div class="upd-file">安装包：${u.asset.name} · ${(u.asset.size / 1048576).toFixed(1)} MB</div>` : `<div class="upd-file">这个版本没有可下载的 exe，去发布页看看。</div>`}
+        ${u.asset ? `<div class="upd-file">安装包：${u.asset.name}${u.asset.size ? " · " + (u.asset.size / 1048576).toFixed(1) + " MB" : ""}</div>` : `<div class="upd-file">这个版本没有可下载的 exe，去发布页看看。</div>`}
         <div class="row-gap" style="justify-content:flex-end;margin-top:16px">
           <button class="ghost" data-act="skip">跳过这个版本</button>
           <button class="ghost" data-act="later">以后再说</button>
@@ -1912,9 +2085,29 @@ $("#btnConvertBb")?.addEventListener("click", convertBbmodel);
 
 
 /* ------------------------------------------------------------------ appearance */
-const ACCENTS = ["#4f8cff", "#37c98b", "#e2a336", "#e4605f", "#a874ff", "#22c3d6", "#ff7ab6"];
-let theme = { accent: "#4f8cff", accent2: "#2f6ae0", bg: "#0d1014", bg2: "#161b22",
-              bgMode: "solid", fade: 0.35, blur: 0, hasImage: false };
+const ACCENTS = ["#e8433f", "#f2c25a", "#4f8cff", "#37c98b", "#e2a336", "#a874ff", "#22c3d6", "#ff7ab6"];
+
+/* 1.2.1 元旦 & 新年：默认「红底 + 奶白字」，装完不用调 */
+const PRESETS = {
+  newyear: { name: "新年红包", mode: "red", accent: "#d62828", accent2: "#a3121f",
+             bg: "#cf1f2b", bg2: "#e8453a", bgMode: "gradient", fade: 1, scrim: 0, festive: "newyear" },
+  cream:   { name: "新年奶白", mode: "light", accent: "#c8102e", accent2: "#9c0d24",
+             bg: "#f8f0e2", bg2: "#f2e2cc", bgMode: "gradient", fade: 1, scrim: 0, festive: "newyear" },
+  classic: { name: "经典蓝", mode: "dark", accent: "#4f8cff", accent2: "#2f6ae0",
+             bg: "#0d1014", bg2: "#161b22", bgMode: "solid", fade: 0.35, scrim: 0.45, festive: "" },
+  pine:    { name: "松绿", mode: "dark", accent: "#2fae6b", accent2: "#1d7b4b",
+             bg: "#08120e", bg2: "#10231b", bgMode: "gradient", fade: 1, scrim: 0.5, festive: "" },
+};
+const DEFAULT_THEME = Object.assign({ blur: 0, hasImage: false }, PRESETS.newyear);
+
+const DARK_VARS = { panel: "#161b22", panel2: "#1b212a", line: "#232b36", line2: "#2e3846",
+                    text: "#dbe3ee", muted: "#7f8b9c", bg2: "#12161c" };
+const LIGHT_VARS = { panel: "#fffaf3", panel2: "#fbf1e4", line: "#e8d9c5", line2: "#dcc9b1",
+                     text: "#2b1a15", muted: "#8d7264", bg2: "#f1e6d6" };
+const RED_VARS = { panel: "#fff8ec", panel2: "#fdf0dc", line: "#f2dcb8", line2: "#eccf9f",
+                   text: "#3a1d15", muted: "#8a5c4a", bg2: "#c8202b" };
+
+let theme = Object.assign({}, DEFAULT_THEME);
 
 function shade(hex, k) {
   const n = parseInt(hex.replace("#", ""), 16);
@@ -1933,14 +2126,29 @@ function luminance(hex) {
 function applyTheme(t) {
   theme = Object.assign(theme, t || {});
   const root = document.documentElement;
+  const mode = theme.mode || "dark";
+  const light = mode === "light", red = mode === "red";
+  if (document.body) {
+    document.body.classList.toggle("light", light);
+    document.body.classList.toggle("red", red);
+  }
+  const V = red ? RED_VARS : (light ? LIGHT_VARS : DARK_VARS);
+  root.style.setProperty("--panel", V.panel);
+  root.style.setProperty("--panel-2", V.panel2);
+  root.style.setProperty("--line", V.line);
+  root.style.setProperty("--line-2", V.line2);
+  root.style.setProperty("--text", V.text);
+  root.style.setProperty("--muted", V.muted);
+  root.style.setProperty("--bg-2", V.bg2);
   root.style.setProperty("--accent", theme.accent);
   root.style.setProperty("--accent-2", theme.accent2 || shade(theme.accent, 0.75));
   root.style.setProperty("--bg", theme.bg);
   root.style.setProperty("--bg-fade", String(theme.fade));
   root.style.setProperty("--bg-blur", theme.blur + "px");
-  // 背景越亮，暗化越重，避免浅色把界面冲成一片白
+  // 背景越亮，暗化越重，避免浅色把界面冲成一片白；浅色主题本身就不要加暗层
   const lum = luminance(theme.bg);
-  const scrim = Math.max(theme.scrim ?? 0.45, lum > 0.55 ? 0.72 : 0.35);
+  const scrim = mode === "dark" ? Math.max(theme.scrim ?? 0.45, lum > 0.55 ? 0.72 : 0.35)
+                                : (theme.scrim ?? 0);
   root.style.setProperty("--scrim", String(scrim));
   // 背景统一交给 html + ::before 绘制，body 保持透明，这样暗化层才压得住
   let layer = "none";
@@ -1953,6 +2161,43 @@ function applyTheme(t) {
   }
   root.style.setProperty("--bg-image", layer);
   root.style.setProperty("--bg-fade", String(fade));
+  paintFestive();
+}
+
+/* 新年装饰：灯笼 + 落金屑，纯 CSS 动画，点不到 */
+function paintFestive() {
+  const on = theme.festive === "newyear";
+  document.body.classList.toggle("fest", on);
+  const bar = document.querySelector(".titlebar");
+  let tag = document.querySelector(".fest-tag");
+  if (on) {
+    if (!tag && bar) {
+      tag = document.createElement("span");
+      tag.className = "fest-tag";
+      tag.textContent = "🏮 元旦快乐 · 新年大吉 🏮";
+      const brand = bar.querySelector(".brand");
+      if (brand && brand.nextSibling) bar.insertBefore(tag, brand.nextSibling);
+      else bar.appendChild(tag);
+    }
+  } else if (tag) {
+    tag.remove();
+  }
+  let layer = document.getElementById("festLayer");
+  if (!on) { if (layer) layer.remove(); return; }
+  if (layer) return;
+  layer = document.createElement("div");
+  layer.id = "festLayer";
+  let html = "";
+  for (let i = 0; i < 26; i++) {
+    const left = (Math.random() * 100).toFixed(2);
+    const dur = (7 + Math.random() * 8).toFixed(2);
+    const delay = (Math.random() * 12).toFixed(2);
+    const size = (3 + Math.random() * 4).toFixed(1);
+    html += `<i class="spark" style="left:${left}%;width:${size}px;height:${size}px;` +
+            `animation-duration:${dur}s;animation-delay:-${delay}s"></i>`;
+  }
+  layer.innerHTML = html;
+  document.body.appendChild(layer);
 }
 
 async function saveTheme() {
@@ -1977,6 +2222,14 @@ async function openAppearance() {
     <div class="modal-box ui-dialog" style="width:520px">
       <div class="modal-head"><b>外观设置</b><button class="ghost tiny" data-x>×</button></div>
       <div class="modal-body">
+        <div class="acc-sec">
+          <div class="acc-title">配色预设</div>
+          <div class="row-gap preset-row">
+            ${Object.entries(PRESETS).map(([k, p]) => `<button class="ghost preset${(theme.festive === "newyear" ? "newyear" : "") === k || (!theme.festive && k === "classic") ? " on" : ""}" data-preset="${k}"><i style="background:linear-gradient(135deg,${p.accent},${p.bg2})"></i>${p.name}</button>`).join("")}
+          </div>
+          <div class="muted" style="font-size:11px;margin-top:6px">装完默认是「新年红包」：红底 + 奶白字。想要奶白底红字的点「新年奶白」，不想要节日的点「经典蓝」。</div>
+        </div>
+
         <div class="acc-sec">
           <div class="acc-title">主题色</div>
           <div class="row-gap">
@@ -2027,6 +2280,32 @@ async function openAppearance() {
   wrap.addEventListener("click", (e) => { if (e.target === wrap) close(); });
 
   const refresh = () => applyTheme(theme);
+
+  function syncPanel() {
+    $q("#apAccent").value = theme.accent;
+    wrap.querySelectorAll(".swatch").forEach((x) => x.classList.toggle("active", x.dataset.c === theme.accent));
+    wrap.querySelectorAll("[data-mode]").forEach((x) => x.classList.toggle("on", x.dataset.mode === theme.bgMode));
+    $q("#apSolid").hidden = theme.bgMode !== "solid";
+    $q("#apGrad").hidden = theme.bgMode !== "gradient";
+    $q("#apImage").hidden = theme.bgMode !== "image";
+    $q("#apBlurRow").hidden = theme.bgMode !== "image";
+    $q("#apBg").value = theme.bg;
+    $q("#apBg1").value = theme.bg;
+    $q("#apBg2").value = theme.bg2;
+    $q("#apFade").value = theme.fade;
+    $q("#apScrim").value = theme.scrim ?? 0.45;
+    $q("#apBlur").value = theme.blur;
+    const now = Object.keys(PRESETS).find((k) => PRESETS[k].accent === theme.accent && PRESETS[k].bg === theme.bg);
+    wrap.querySelectorAll("[data-preset]").forEach((x) => x.classList.toggle("on", x.dataset.preset === now));
+  }
+
+  wrap.querySelectorAll("[data-preset]").forEach((b) => {
+    b.onclick = () => {
+      theme = Object.assign({}, PRESETS[b.dataset.preset], { blur: 0, hasImage: false });
+      refresh();
+      syncPanel();
+    };
+  });
 
   $q("#apAccent").oninput = (e) => { theme.accent = e.target.value; theme.accent2 = shade(theme.accent, 0.75); refresh(); };
   wrap.querySelectorAll(".swatch").forEach((b) => {
@@ -2084,8 +2363,7 @@ async function openAppearance() {
 
   $q("#apSave").onclick = async () => { await saveTheme(); close(); };
   $q("#apReset").onclick = async () => {
-    theme = { accent: "#4f8cff", accent2: "#2f6ae0", bg: "#0d1014", bg2: "#161b22",
-              bgMode: "solid", fade: 0.35, blur: 0, hasImage: false };
+    theme = Object.assign({}, DEFAULT_THEME);
     document.documentElement.style.setProperty("--bg-image", "none");
     applyTheme(theme);
     await saveTheme();
@@ -2839,3 +3117,38 @@ boot().catch((e) => {
 });
 
 showAppVersion();
+
+/* ------------------------------------------------ 元旦资源包开关（启动页） */
+function syncNewYear() {
+  const on = !state.newyear || state.newyear.enabled !== false;
+  const box = $("#nyPack");
+  if (box) box.checked = on;
+  const st = $("#nyState");
+  if (!st) return;
+  if (!state.newyear || state.newyear.installed === false) {
+    st.textContent = "资源包缺失";
+    st.classList.add("off");
+  } else {
+    st.textContent = on ? "已开启 · 进游戏生效" : "已关闭";
+    st.classList.toggle("off", !on);
+  }
+}
+
+(function bindNewYear() {
+  const box = $("#nyPack");
+  if (!box) return;
+  box.addEventListener("change", async () => {
+    const on = box.checked;
+    box.disabled = true;
+    const r = await post("/api/newyear", { enabled: on });
+    box.disabled = false;
+    if (r && r.ok) {
+      state.newyear = { enabled: on, installed: r.installed };
+      setStatus(on ? "元旦资源包已开启，下次进游戏生效" : "元旦资源包已关闭", "ok");
+    } else {
+      setStatus("设置失败", "err");
+    }
+    syncNewYear();
+  });
+})();
+
