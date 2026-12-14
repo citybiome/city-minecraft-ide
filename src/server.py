@@ -1133,6 +1133,112 @@ def ensure_chinese_lang(game_dir: Path) -> None:
         log_line(f"设置中文语言失败：{exc}")
 
 
+NEWYEAR_NAME = "CityNewYear.zip"
+NEWYEAR_ENTRY = "file/" + NEWYEAR_NAME
+
+
+def newyear_src() -> Path:
+    return ROOT / "packs" / NEWYEAR_NAME
+
+
+def newyear_enabled() -> bool:
+    return cfg().get("newyear_pack", True) is not False
+
+
+def pack_targets() -> list:
+    dirs = [mc_dir()]
+    vroot = mc_dir() / "versions"
+    if vroot.exists():
+        for v in vroot.iterdir():
+            if v.is_dir():
+                dirs.append(v)
+    return dirs
+
+
+def _edit_options(opt: Path, enabled: bool) -> bool:
+    """把「元旦资源包」写进/移出 options.txt 的 resourcePacks。"""
+    lines = read_text_auto(opt).splitlines() if opt.exists() else []
+    changed = False
+    idx = None
+    for i, line in enumerate(lines):
+        if line.startswith("resourcePacks:"):
+            idx = i
+            break
+    raw = lines[idx].split(":", 1)[1].strip() if idx is not None else "[]"
+    try:
+        packs = json.loads(raw)
+        if not isinstance(packs, list):
+            packs = []
+    except Exception:
+        packs = []
+    packs = [p for p in packs if str(p) not in (NEWYEAR_ENTRY, NEWYEAR_NAME)]
+    if enabled:
+        packs.append(NEWYEAR_ENTRY)
+    newline = "resourcePacks:" + json.dumps(packs)
+    if idx is None:
+        lines.append(newline)
+        changed = True
+    elif lines[idx] != newline:
+        lines[idx] = newline
+        changed = True
+    for i, line in enumerate(lines):
+        if not line.startswith("incompatibleResourcePacks:"):
+            continue
+        try:
+            bad = json.loads(line.split(":", 1)[1].strip())
+        except Exception:
+            bad = []
+        if not isinstance(bad, list):
+            bad = []
+        keep = [b for b in bad if str(b) not in (NEWYEAR_ENTRY, NEWYEAR_NAME)]
+        if keep != bad:
+            lines[i] = "incompatibleResourcePacks:" + json.dumps(keep)
+            changed = True
+    if changed:
+        opt.parent.mkdir(parents=True, exist_ok=True)
+        opt.write_text("\n".join(lines) + "\n", "utf-8")
+    return changed
+
+
+def apply_newyear_pack(enabled: bool) -> dict:
+    """装/卸资源包，并把所有版本目录的 options.txt 一起改掉。"""
+    save_cfg({"newyear_pack": bool(enabled)})
+    src = newyear_src()
+    touched = 0
+    for d in pack_targets():
+        try:
+            if enabled and src.exists():
+                rp = d / "resourcepacks"
+                rp.mkdir(parents=True, exist_ok=True)
+                dst = rp / NEWYEAR_NAME
+                if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+                    shutil.copy2(src, dst)
+            opt = d / "options.txt"
+            if opt.exists() or enabled:
+                _edit_options(opt, enabled)
+            touched += 1
+        except Exception as exc:
+            log_line(f"元旦资源包写入失败 {d.name}: {exc}")
+    log_line(f"元旦资源包已{'开启' if enabled else '关闭'}（{touched} 个游戏目录）")
+    return {"ok": True, "enabled": bool(enabled), "dirs": touched, "installed": src.exists()}
+
+
+def ensure_newyear_pack(game_dir: Path) -> None:
+    """启动前调用：确保资源包就位、并在 options.txt 里启用。"""
+    enabled = newyear_enabled()
+    src = newyear_src()
+    try:
+        if enabled and src.exists():
+            rp = game_dir / "resourcepacks"
+            rp.mkdir(parents=True, exist_ok=True)
+            dst = rp / NEWYEAR_NAME
+            if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+                shutil.copy2(src, dst)
+        _edit_options(game_dir / "options.txt", enabled)
+    except Exception as exc:
+        log_line(f"配置元旦资源包失败：{exc}")
+
+
 def launch(vid: str, username: str = "Steve", memory: int = 4096, jvm_extra: str = "") -> dict:
     java = pick_java((merge_version(vid).get("javaVersion", {}) or {}).get("majorVersion", 21))
     if not java:
@@ -1182,6 +1288,7 @@ def launch(vid: str, username: str = "Steve", memory: int = 4096, jvm_extra: str
     game_dir = version_dir(vid) if is_isolated(vid) else mc_dir()
     game_dir.mkdir(parents=True, exist_ok=True)
     ensure_chinese_lang(game_dir)
+    ensure_newyear_pack(game_dir)
     try:
         ensure_assets(vid, data)
     except Exception as exc:
@@ -1947,12 +2054,154 @@ def modrinth_pick_version(pid: str, mc: str, loader: str) -> dict | None:
     return None
 
 
-def install_modrinth(pid: str, ptype: str, mc: str = "", loader: str = "", slug: str = "", world: str = "") -> dict:
+
+def modrinth_version_by_id(vid: str) -> dict | None:
+    try:
+        v = http_json(f"{MODRINTH}/version/{vid}", timeout=25)
+    except Exception:
+        return None
+    files = v.get("files", []) or []
+    primary = next((f for f in files if f.get("primary")), files[0] if files else None)
+    if not primary:
+        return None
+    return {"version": v.get("version_number"), "file": primary,
+            "game_versions": v.get("game_versions", []) or [],
+            "loaders": [x.lower() for x in (v.get("loaders") or [])]}
+
+
+def modrinth_versions(pid: str, mc: str = "", loader: str = "") -> dict:
+    """列出一个项目的所有版本，标出哪些能装到当前目标。"""
+    try:
+        versions = http_json(f"{MODRINTH}/project/{pid}/version", timeout=25)
+    except Exception as exc:
+        return {"ok": False, "error": f"读版本列表失败：{exc}"}
+
+    out = []
+    for v in versions or []:
+        gv = v.get("game_versions", []) or []
+        ld = v.get("loaders", []) or []
+        files = v.get("files", []) or []
+        primary = next((f for f in files if f.get("primary")), files[0] if files else None)
+        if not primary:
+            continue
+        match = True
+        if mc and mc not in gv:
+            match = False
+        if loader and loader.lower() not in [x.lower() for x in ld]:
+            match = False
+        out.append({
+            "id": v.get("id"),
+            "name": v.get("name") or v.get("version_number"),
+            "version": v.get("version_number"),
+            "type": v.get("version_type"),
+            "game_versions": gv[:12],
+            "loaders": ld,
+            "date": (v.get("date_published") or "")[:10],
+            "downloads": v.get("downloads", 0),
+            "filename": primary.get("filename"),
+            "size": primary.get("size", 0),
+            "url": primary.get("url"),
+            "changelog": (v.get("changelog") or "")[:600],
+            "match": match,
+        })
+    # 能装到当前目标的排前面，其次是新版本
+    out.sort(key=lambda x: (not x["match"]))
+    rec = next((x for x in out if x["match"]), None)
+    return {"ok": True, "versions": out[:60], "recommended": rec["id"] if rec else "",
+            "mc": mc, "loader": loader}
+
+
+def mods_targets() -> list:
+    """能被选为"装到这里"的目录：每个已安装版本（隔离或全局）+ 全局 mods。"""
+    out = []
+    sel = (cfg().get("selected") or "").strip()
+    installed = []
+    vdir = mc_dir() / "versions"
+    if vdir.exists():
+        for d in sorted(vdir.iterdir()):
+            if d.is_dir() and (d / f"{d.name}.json").exists():
+                installed.append(d.name)
+
+    for vid in installed:
+        try:
+            data = json.loads((mc_dir() / "versions" / vid / f"{vid}.json").read_text("utf-8"))
+        except Exception:
+            data = {}
+        game = data.get("clientVersion") or data.get("id") or vid
+        loader = detect_loader(vid, data)
+        iso = is_isolated(vid)
+        d = mods_dir_for(vid)
+        out.append({
+            "vid": vid, "game": game, "loader": loader, "isolated": iso,
+            "dir": str(d),
+            "label": f"{vid} · {loader}" + ("（版本隔离）" if iso else ""),
+            "selected": vid == sel,
+        })
+
+    g = mc_dir() / "mods"
+    out.append({"vid": "", "game": "", "loader": "", "isolated": False,
+                "dir": str(g), "label": "全局 mods（所有未隔离版本共用）", "selected": False})
+    out.sort(key=lambda x: (not x["selected"], x["vid"] == "", x["vid"]))
+    return out
+
+
+def _safe_target_dir(raw: str) -> Path | None:
+    """只允许 .minecraft 里面的目录，防止被写到系统别处。"""
+    try:
+        d = Path(raw).resolve()
+    except Exception:
+        return None
+    root = mc_dir().resolve()
+    try:
+        d.relative_to(root)
+    except Exception:
+        return None
+    return d
+
+
+def install_modrinth(pid: str, ptype: str, mc: str = "", loader: str = "", slug: str = "",
+                     world: str = "", target_vid: str = "", target_dir: str = "",
+                     version_id: str = "") -> dict:
     if ptype == "modpack":
         return install_modpack(pid, mc, slug)
-    picked = modrinth_pick_version(pid, mc, loader)
+
+    # 玩家选的目录优先；没指定就用当前选中版本（隔离版本进 versions/<v>/mods）
+    dest_root = None
+    if target_dir:
+        dest_root = _safe_target_dir(target_dir)
+        if dest_root is None:
+            return {"ok": False, "error": "目标目录必须在 .minecraft 里面"}
+    elif target_vid:
+        dest_root = mods_dir_for(target_vid) if ptype == "mod" else (mc_dir() / {"resourcepack": "resourcepacks", "shader": "shaderpacks"}.get(ptype, "mods"))
+        try:
+            vdata = json.loads((mc_dir() / "versions" / target_vid / f"{target_vid}.json").read_text("utf-8"))
+        except Exception:
+            vdata = {}
+        if not mc:
+            mc = vdata.get("clientVersion") or vdata.get("id") or target_vid
+        if not loader:
+            loader = detect_loader(target_vid, vdata)
+            if loader in ("原版", ""):
+                loader = ""
+    else:
+        sel = (cfg().get("selected") or "").strip()
+        if sel and ptype == "mod":
+            dest_root = mods_dir_for(sel)
+
+    if version_id:
+        pv = modrinth_version_by_id(version_id)
+        if not pv:
+            return {"ok": False, "error": "这个版本的文件已经下架了，换一个版本试试"}
+        picked = pv
+    else:
+        picked = modrinth_pick_version(pid, mc, loader)
     if not picked:
         return {"ok": False, "error": f"没有找到适配 {mc or '任意版本'} / {loader or '任意加载器'} 的文件"}
+
+    if not mc:
+        mc = ",".join(picked.get("game_versions") or [])[:40]
+    if not loader:
+        loader = "/".join(picked.get("loaders") or [])[:20]
     name = picked["file"]["filename"]
     url = picked["file"]["url"]
     if ptype == "datapack":
@@ -1961,12 +2210,25 @@ def install_modrinth(pid: str, ptype: str, mc: str = "", loader: str = "", slug:
         dest = base / name
     else:
         folder = {"mod": "mods", "resourcepack": "resourcepacks", "shader": "shaderpacks"}.get(ptype, "mods")
-        dest = mc_dir() / folder / name
+        base = dest_root if dest_root else (mc_dir() / folder)
+        if dest_root:
+            folder = dest_root.name or folder
+        dest = base / name
     set_progress(task=f"下载 {name}", running=True, error=None, done=0, total=1, message=name)
     download(url, dest, name)
     set_progress(running=False, message="完成", done=1, total=1)
     log_line(f"已安装 {folder}/{name}")
-    return {"ok": True, "path": str(dest), "version": picked["version"], "folder": folder}
+    warn = ""
+    if ptype == "mod":
+        low = name.lower()
+        need = "fabric" if "fabric" in low else ("neoforge" if "neoforge" in low else ("forge" in low and "forge"))
+        if need and loader and need not in loader.lower():
+            warn = f"这个文件是 {need} 的，但目标版本是 {loader}，装进去不会生效"
+        elif need and not loader:
+            warn = f"这个文件是 {need} 的，目标版本没装加载器（原版），装进去不会生效"
+
+    return {"ok": True, "path": str(dest), "version": picked["version"], "folder": folder,
+            "dir": str(dest.parent), "mc": mc, "loader": loader, "warn": warn}
 
 
 def install_modpack(pid: str, mc: str = "", slug: str = "") -> dict:
@@ -2629,8 +2891,9 @@ def search_project(q: str, limit: int = 60) -> list:
 
 
 # --------------------------------------------------------------------------- update
-APP_VERSION = "1.shot1.0"
+APP_VERSION = "1.2.1"
 DEFAULT_UPDATE_REPO = "citybiome/city-minecraft-ide"
+DEFAULT_UPDATE_MIRROR = "citybiome-mcide/city-minecraft-ide"   # Gitee 国内镜像
 
 
 def parse_version(v: str):
@@ -2641,12 +2904,63 @@ def parse_version(v: str):
     return tuple(nums)
 
 
+GITEE_API = "https://gitee.com/api/v5"
+
+
+def _release_from_gitee(repo: str):
+    """Gitee 的发行版，JSON 和 GitHub 差不多，不需要 token。"""
+    repo = repo.strip().strip("/")
+    data = http_json_any([f"{GITEE_API}/repos/{repo}/releases?per_page=1"], timeout=15)
+    if isinstance(data, list):
+        if not data:
+            return None
+        data = data[0]
+    if not isinstance(data, dict) or not data.get("tag_name"):
+        return None
+    assets = []
+    for a in data.get("assets") or []:
+        assets.append({"name": a.get("name"), "size": a.get("size") or 0,
+                       "url": a.get("browser_download_url") or
+                              f"https://gitee.com/{repo}/releases/download/{data.get('tag_name')}/{a.get('name')}"})
+    return {"tag": data.get("tag_name"), "name": data.get("name") or data.get("tag_name"),
+            "body": (data.get("body") or "")[:4000], "assets": assets,
+            "page": f"https://gitee.com/{repo}/releases/tag/{data.get('tag_name')}",
+            "published": data.get("created_at")}
+
+
 def check_update(repo: str = "", current: str = "") -> dict:
-    """问 GitHub 要最新 release，和本地版本比一下。"""
+    """先问 GitHub，连不上就问 Gitee 镜像，然后比版本。"""
     repo = (repo or cfg().get("update_repo") or DEFAULT_UPDATE_REPO).strip().strip("/")
+    mirror = (cfg().get("update_mirror") or DEFAULT_UPDATE_MIRROR).strip().strip("/")
     current = current or cfg().get("app_version") or APP_VERSION
     if not repo:
         return {"ok": False, "error": "还没有配置更新源（在设置里填 用户名/仓库）", "current": current}
+
+    # 国内镜像优先：配了 Gitee 就先问 Gitee
+    if mirror:
+        try:
+            g = _release_from_gitee(mirror)
+            if g:
+                latest = re.sub(r"^[vV]", "", g["tag"])
+                pick = None
+                for a in g["assets"]:
+                    n = (a["name"] or "").lower()
+                    if n.endswith(".exe") and ("setup" in n or "install" in n):
+                        pick = a
+                        break
+                if pick is None:
+                    for a in g["assets"]:
+                        if (a["name"] or "").lower().endswith(".exe"):
+                            pick = a
+                            break
+                return {"ok": True, "current": current, "latest": latest, "tag": g["tag"],
+                        "hasUpdate": parse_version(latest) > parse_version(current),
+                        "name": g["name"], "notes": g["body"], "page": g["page"],
+                        "published": g["published"], "asset": pick, "assets": g["assets"][:10],
+                        "repo": mirror, "source": "gitee"}
+        except Exception:
+            pass
+
     try:
         data = http_json_any([f"https://api.github.com/repos/{repo}/releases/latest"], timeout=15)
     except Exception as exc:
@@ -2694,6 +3008,7 @@ def check_update(repo: str = "", current: str = "") -> dict:
         "asset": pick,
         "assets": assets[:10],
         "repo": repo,
+        "source": "github",
     }
 
 
@@ -3299,13 +3614,15 @@ def msa_finish(device_code: str) -> dict:
 # --------------------------------------------------------------------------- launcher
 def detect_loader(vid: str, data: dict | None) -> str:
     low = vid.lower()
-    if "neoforge" in low:
+    # 名字先判断；再兜底看 libraries（有的实例名字很随意）
+    libs = " ".join(str(l.get("name", "")) for l in (data or {}).get("libraries") or []).lower()
+    if "neoforge" in low or "neoforge" in libs:
         return "NeoForge"
-    if "forge" in low:
-        return "Forge"
-    if "quilt" in low:
+    if "quilt" in low or "quilt-loader" in libs:
         return "Quilt"
-    if "fabric" in low:
+    if "forge" in low or "forge" in libs:
+        return "Forge"
+    if "fabric" in low or "fabric-loader" in libs:
         return "Fabric"
     if "optifine" in low:
         return "OptiFine"
@@ -3921,6 +4238,9 @@ def build_get(handler, path: str, qs: dict) -> bool:
         return handler._json(check_update()) or True
     if path == "/api/theme":
         return handler._json({"ok": True, "theme": get_theme()}) or True
+    if path == "/api/newyear":
+        return handler._json({"ok": True, "enabled": newyear_enabled(),
+                              "installed": newyear_src().exists()}) or True
     if path == "/api/theme/bg":
         f = THEME_BG()
         if not f.exists():
@@ -4054,6 +4374,9 @@ def build_post(handler, path: str, body: dict) -> bool:
     if path == "/api/jar/javap":
         handler._json(javap_class(body.get("path", ""), body.get("entry", "")))
         return True
+    if path == "/api/newyear":
+        handler._json(apply_newyear_pack(bool(body.get("enabled", True))))
+        return True
     if path == "/api/update/check":
         handler._json(check_update(body.get("repo", ""), body.get("current", "")))
         return True
@@ -4105,7 +4428,8 @@ def build_post(handler, path: str, body: dict) -> bool:
     if path == "/api/modrinth/install":
         res = install_modrinth(body.get("id", ""), body.get("type", "mod"),
                                body.get("mc", ""), body.get("loader", ""), body.get("slug", ""),
-                               body.get("world", ""))
+                               body.get("world", ""), body.get("target", ""), body.get("dir", ""),
+                               body.get("version_id", ""))
         handler._json(res)
         return True
     if path == "/api/loader/install" and body.get("type") == "quilt":
@@ -4239,6 +4563,7 @@ class Handler(SimpleHTTPRequestHandler):
                     "projectDir": str(project_dir()),
                     "javas": find_javas(),
                     "config": cfg(),
+                    "newyear": {"enabled": newyear_enabled(), "installed": newyear_src().exists()},
                 })
             if path == "/api/versions":
                 return self._json(list_versions(qs.get("refresh", ["0"])[0] == "1"))
@@ -4250,6 +4575,12 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json({"fabric": fabric_loaders(mc), "forge": forge_versions(mc)})
             if path == "/api/java":
                 return self._json({"local": find_javas(), "remote": java_remote()})
+            if path == "/api/modrinth/versions":
+                return self._json(modrinth_versions(qs.get("id", [""])[0],
+                                                   qs.get("mc", [""])[0],
+                                                   qs.get("loader", [""])[0]))
+            if path == "/api/mods/targets":
+                return self._json({"ok": True, "targets": mods_targets()})
             if path == "/api/mods":
                 return self._json({"mods": list_mods(), "dir": str(mc_dir() / "mods")})
             if path == "/api/jar":
