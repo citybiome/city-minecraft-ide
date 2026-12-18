@@ -236,8 +236,12 @@ class SetupForm : Form
 
     private void StartInstall()
     {
-        installDir = pathBox.Text.Trim();
-        if (installDir.Length == 0) { MessageBox.Show("请选择安装位置"); return; }
+        string chosen = pathBox.Text.Trim();
+        if (chosen.Length == 0) { MessageBox.Show("请选择安装位置"); return; }
+        string safeDir = Installer.NormalizeDir(chosen);
+        if (!string.Equals(safeDir, chosen.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+            MessageBox.Show("不能直接装到磁盘根目录，已改为：\n" + safeDir, "安装 City Minecraft Java IDE");
+        installDir = safeDir;
 
         step = 1;
         Controls.Clear();
