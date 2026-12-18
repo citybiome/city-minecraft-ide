@@ -14,7 +14,7 @@ using System.Windows.Forms;
 static class Installer
 {
     const string AppName = "City Minecraft Java IDE";
-    public const string Version = "1.2.2";
+    public const string Version = "1.2.3";
     public const string RegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\CityMinecraftIDE";
 
     [STAThread]
