@@ -1,4 +1,4 @@
-﻿# City Minecraft Java IDE
+# City Minecraft Java IDE
 
 一个给 Minecraft 模组开发用的**本地 IDE**：原生窗口、内置编译器、下载启动一条龙。
 不用装 IDEA、不用配 Gradle，装完就能写代码、编模组、开游戏。
@@ -19,7 +19,12 @@
 
 ## 装
 
-下载 [Releases](../../releases) 里的 `CityMinecraft-IDE-x.y.z-Setup.exe`，双击安装，不需要管理员权限，自带 Python 和 WebView2 运行时。
+- **Gitee 下载（国内直连）**：[Releases · v1.2.1](https://gitee.com/citybiome-mcide/city-minecraft-ide/releases/tag/v1.2.1)
+- **GitHub 备用**：[Releases](https://github.com/citybiome/city-minecraft-ide/releases)
+
+下载 `CityMinecraft-IDE-1.2.1-Setup.exe`，双击安装，不需要管理员权限，自带 Python 和 WebView2 运行时。
+
+官网宣传页：https://city-minecraft-ide.netlify.app/
 
 ## 从源码构建
 
