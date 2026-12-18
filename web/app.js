@@ -1,4 +1,4 @@
-﻿const $ = (sel, root = document) => root.querySelector(sel);
+const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
 /* ---------------- 错误捕获：任何前端异常都送到后端 + 顶部红条 ---------------- */
@@ -472,8 +472,19 @@ function openSettings() {
       <button class="ghost" id="setCheckUpdate">检查更新</button>
       <span class="muted" id="setUpdateMsg">当前版本 ${state.version || "1.shot1.0"}</span>
     </div>
-    <button class="primary wide" id="setSave">保存</button>`;
+    <button class="primary wide" id="setSave">保存</button>
+    <div class="row-gap" style="margin:14px 0 0;padding-top:14px;border-top:1px solid var(--line)">
+      <button class="ghost" id="setUninstall">卸载本程序</button>
+      <span class="muted">开始菜单和 Windows「应用」里也能卸载</span>
+    </div>`;
   $("#modal").hidden = false;
+  const unBtn = $("#setUninstall");
+  if (unBtn) unBtn.addEventListener("click", async () => {
+    if (!confirm("确定卸载 City Minecraft Java IDE？\n\n会删除程序文件和快捷方式；你的 .minecraft 存档、模组、日志不会被删除。")) return;
+    const r = await post("/api/uninstall");
+    if (r && r.ok) { $("#modal").hidden = true; setStatus("已打开卸载程序"); }
+    else setStatus((r && r.error) || "卸载失败");
+  });
   $("#setCheckUpdate").addEventListener("click", async () => {
     const repo = $("#setRepo").value.trim();
     const mirror = $("#setMirrorRepo").value.trim();
