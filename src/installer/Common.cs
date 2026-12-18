@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -14,7 +14,7 @@ using System.Windows.Forms;
 static class Installer
 {
     const string AppName = "City Minecraft Java IDE";
-    public const string Version = "1.2.1";
+    public const string Version = "1.2.2";
     public const string RegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\CityMinecraftIDE";
 
     [STAThread]
@@ -37,6 +37,15 @@ static class Installer
             else if (a == "--silent" || a == "/S") silent = true;
             else if (a == "--uninstall") uninstall = true;
         }
+
+        // 卸载程序是安装包自身的副本，名字叫 Uninstall.exe：双击它应当直接进入卸载，
+        // 而不是再弹一次安装向导。
+        try
+        {
+            string selfName = Path.GetFileName(Application.ExecutablePath);
+            if (string.Equals(selfName, "Uninstall.exe", StringComparison.OrdinalIgnoreCase)) uninstall = true;
+        }
+        catch { }
 
         if (uninstall)
         {
@@ -142,11 +151,11 @@ static class Shortcuts
                                      "City Minecraft Java IDE");
             Directory.CreateDirectory(sm);
             Make(Path.Combine(sm, "City Minecraft Java IDE.lnk"), target, dir);
-            Make(Path.Combine(sm, "卸载.lnk"), Path.Combine(dir, "Uninstall.exe"), dir);
+            Make(Path.Combine(sm, "卸载.lnk"), Path.Combine(dir, "Uninstall.exe"), dir, "--uninstall");
         }
     }
 
-    static void Make(string lnkPath, string target, string workdir)
+    static void Make(string lnkPath, string target, string workdir, string arguments = "")
     {
         try
         {
@@ -156,6 +165,8 @@ static class Shortcuts
             Type lt = lnk.GetType();
             lt.InvokeMember("TargetPath", BindingFlags.SetProperty, null, lnk, new object[] { target });
             lt.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, lnk, new object[] { workdir });
+            if (!string.IsNullOrEmpty(arguments))
+                lt.InvokeMember("Arguments", BindingFlags.SetProperty, null, lnk, new object[] { arguments });
             lt.InvokeMember("IconLocation", BindingFlags.SetProperty, null, lnk,
                 new object[] { target + ",0" });
             lt.InvokeMember("Description", BindingFlags.SetProperty, null, lnk, new object[] { AppName });
