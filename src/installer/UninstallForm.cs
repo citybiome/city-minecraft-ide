@@ -78,17 +78,62 @@ class UninstallForm : Form
     {
         Registry.Unregister();
         Shortcuts.RemoveAll();
+        // 启动器可能还开着（CityIDE.exe + Python 后端），占着文件，先结束掉再删目录
         try
         {
-            string bat = Path.Combine(Path.GetTempPath(), "cityide-uninstall.bat");
-            File.WriteAllText(bat,
-                "@echo off\r\n" +
-                "ping -n 3 127.0.0.1 >nul\r\n" +
-                "rmdir /s /q \"" + dir + "\"\r\n" +
-                "del /q \"" + bat + "\"\r\n", System.Text.Encoding.Default);
-            Process.Start(new ProcessStartInfo("cmd.exe", "/c \"" + bat + "\"") { CreateNoWindow = true, UseShellExecute = false });
+            string full = Path.GetFullPath(dir).TrimEnd('\\') + "\\";
+            foreach (Process p in Process.GetProcesses())
+            {
+                try
+                {
+                    if (p.Id == Process.GetCurrentProcess().Id) continue;
+                    string f = p.MainModule.FileName;
+                    if (!string.IsNullOrEmpty(f) && f.StartsWith(full, StringComparison.OrdinalIgnoreCase))
+                        p.Kill();
+                }
+                catch { }
+            }
         }
         catch { }
+        try { System.Threading.Thread.Sleep(400); } catch { }
+
+        // 写一个 bat：等本进程退出后删安装目录；bat 放 %TEMP%，写不进去就放安装目录的上一级
+        string script =
+            "@echo off\r\n" +
+            "cd /d \"%SystemRoot%\"\r\n" +
+            "ping -n 3 127.0.0.1 >nul\r\n" +
+            "taskkill /f /im CityIDE.exe >nul 2>&1\r\n" +
+            "rmdir /s /q \"" + dir + "\"\r\n" +
+            "del /q \"%~f0\" >nul 2>&1\r\n";
+        string bat = null;
+        try
+        {
+            bat = Path.Combine(Path.GetTempPath(), "cityide-uninstall.bat");
+            File.WriteAllText(bat, script, System.Text.Encoding.Default);
+        }
+        catch { bat = null; }
+        if (bat == null)
+        {
+            try
+            {
+                bat = Path.Combine(Path.GetDirectoryName(dir), "cityide-uninstall.bat");
+                File.WriteAllText(bat, script, System.Text.Encoding.Default);
+            }
+            catch { bat = null; }
+        }
+        if (bat != null)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo("cmd.exe", "/c \"" + bat + "\"")
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    WorkingDirectory = Path.GetDirectoryName(bat)
+                });
+            }
+            catch { }
+        }
         Close();
     }
 }
