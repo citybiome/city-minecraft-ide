@@ -17,9 +17,9 @@ REPO = os.environ.get("GITEE_REPO", "city-minecraft-ide")
 API = "https://gitee.com/api/v5"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo/ 根目录
 DIST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dist")
-TAG = os.environ.get("RELEASE_TAG", "v1.2.3")
-ASSET = os.environ.get("RELEASE_ASSET", os.path.join(DIST, "CityMinecraft-IDE-1.2.3-Setup.exe"))
-NOTES = os.environ.get("RELEASE_NOTES", os.path.join(ROOT, "RELEASE-1.2.3.md"))
+TAG = os.environ.get("RELEASE_TAG", "v1.2.4")
+ASSET = os.environ.get("RELEASE_ASSET", os.path.join(DIST, "CityMinecraft-IDE-1.2.4-Setup.exe"))
+NOTES = os.environ.get("RELEASE_NOTES", os.path.join(ROOT, "RELEASE-1.2.4.md"))
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__"}
 
