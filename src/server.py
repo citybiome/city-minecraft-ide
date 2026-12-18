@@ -1,4 +1,4 @@
-"""Jiang's Java IDE - local backend (stdlib only)."""
+﻿"""Jiang's Java IDE - local backend (stdlib only)."""
 from __future__ import annotations
 
 import http.client
@@ -2891,7 +2891,7 @@ def search_project(q: str, limit: int = 60) -> list:
 
 
 # --------------------------------------------------------------------------- update
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 DEFAULT_UPDATE_REPO = "citybiome/city-minecraft-ide"
 DEFAULT_UPDATE_MIRROR = "citybiome-mcide/city-minecraft-ide"   # Gitee 国内镜像
 
@@ -4709,6 +4709,16 @@ class Handler(SimpleHTTPRequestHandler):
             if path == "/api/open":
                 target = body.get("path") or str(mc_dir())
                 os.startfile(target)  # noqa: S606
+                return self._json({"ok": True})
+            if path == "/api/uninstall":
+                exe = ROOT / "Uninstall.exe"
+                if not exe.exists():
+                    return self._json({"ok": False,
+                                       "error": "当前是便携版，没有卸载程序；直接删除这个目录即可，.minecraft 不受影响。"})
+                try:
+                    subprocess.Popen([str(exe), "--uninstall"], cwd=str(ROOT))
+                except Exception as exc:
+                    return self._json({"ok": False, "error": str(exc)})
                 return self._json({"ok": True})
             if path == "/api/project/new":
                 pd = Path(body.get("path") or project_dir())
