@@ -16,13 +16,14 @@
 - **账户**：离线账户、自定义皮肤、微软正版登录
 - **灵动岛**：启动游戏后在游戏窗口上方浮一条状态条，点开左边日志右边诊断
 - **可换外观**：主题色、背景（纯色 / 渐变 / 图片）
+- **WebView2 兜底**：32 位系统或 WebView2 缺失时自动装运行时，装不上就用默认浏览器打开界面
 
 ## 装
 
-- **Gitee 下载（国内直连）**：[Releases · v1.2.2](https://gitee.com/citybiome-mcide/city-minecraft-ide/releases/tag/v1.2.2)
+- **Gitee 下载（国内直连）**：[Releases · v1.2.3](https://gitee.com/citybiome-mcide/city-minecraft-ide/releases/tag/v1.2.3)
 - **GitHub 备用**：[Releases](https://github.com/citybiome/city-minecraft-ide/releases)
 
-下载 `CityMinecraft-IDE-1.2.2-Setup.exe`，双击安装，不需要管理员权限，自带 Python 和 WebView2 运行时。
+下载 `CityMinecraft-IDE-1.2.3-Setup.exe`，双击安装，不需要管理员权限，自带 Python；WebView2 运行时缺失时会自动下载安装，装不上就用默认浏览器打开界面。
 
 官网宣传页：https://city-minecraft-ide.netlify.app/
 
