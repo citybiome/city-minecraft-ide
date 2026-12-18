@@ -20,10 +20,10 @@
 
 ## 装
 
-- **Gitee 下载（国内直连）**：[Releases · v1.2.3](https://gitee.com/citybiome-mcide/city-minecraft-ide/releases/tag/v1.2.3)
+- **Gitee 下载（国内直连）**：[Releases · v1.2.4](https://gitee.com/citybiome-mcide/city-minecraft-ide/releases/tag/v1.2.4)
 - **GitHub 备用**：[Releases](https://github.com/citybiome/city-minecraft-ide/releases)
 
-下载 `CityMinecraft-IDE-1.2.3-Setup.exe`，双击安装，不需要管理员权限，自带 Python；WebView2 运行时缺失时会自动下载安装，装不上就用默认浏览器打开界面。
+下载 `CityMinecraft-IDE-1.2.4-Setup.exe`，双击安装，不需要管理员权限，自带 Python；WebView2 运行时缺失时会自动下载安装，装不上就用默认浏览器打开界面。
 
 官网宣传页：https://city-minecraft-ide.netlify.app/
 
@@ -34,6 +34,7 @@
 - 或启动器「设置 → 卸载本程序」
 
 只删程序文件和快捷方式，`.minecraft` 里的存档、模组、日志不会动。
+安装目录不能是磁盘根目录（如 `D:\`）：选到根目录时会自动改装到 `D:\CityMinecraftIDE`，卸载也绝不会删除磁盘根目录或系统目录。
 
 ## 从源码构建
 
