@@ -137,6 +137,49 @@ static class Program
         catch { }
     }
 
+    /// <summary>本机 WebView2 运行时版本；没装/读不到返回 null。</summary>
+    public static string WebView2RuntimeVersion()
+    {
+        try { return CoreWebView2Environment.GetAvailableBrowserVersionString(); }
+        catch { return null; }
+    }
+
+    /// <summary>WebView2 用不了时的兜底：用系统默认浏览器打开启动器界面。</summary>
+    public static void OpenBrowser()
+    {
+        try { Process.Start(new ProcessStartInfo(Home) { UseShellExecute = true }); }
+        catch { }
+    }
+
+    /// <summary>下载并静默安装 WebView2 Evergreen 运行时（微软官方引导程序，普通用户权限即可）。</summary>
+    public static bool InstallWebView2(out string err)
+    {
+        err = "";
+        try
+        {
+            string dest = Path.Combine(Path.GetTempPath(), "MicrosoftEdgeWebView2Setup.exe");
+            using (WebClient wc = new WebClient())
+            {
+                wc.Proxy = null;
+                wc.Headers.Add("User-Agent", "Mozilla/5.0");
+                wc.DownloadFile("https://go.microsoft.com/fwlink/p/?LinkId=2124703", dest);
+            }
+            ProcessStartInfo psi = new ProcessStartInfo(dest, "/silent /install");
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            using (Process p = Process.Start(psi))
+            {
+                if (p != null) p.WaitForExit(300000);
+            }
+            return WebView2RuntimeVersion() != null;
+        }
+        catch (Exception ex)
+        {
+            err = ex.Message;
+            return false;
+        }
+    }
+
     public static void EnsureServer(string dir)
     {
         if (ServerUp())
@@ -179,10 +222,6 @@ class MainForm : Form
         BackColor = Color.FromArgb(13, 16, 20);
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
-        web = new WebView2();
-        web.Dock = DockStyle.Fill;
-        web.DefaultBackgroundColor = Color.FromArgb(13, 16, 20);
-        Controls.Add(web);
         Load += OnLoaded;
 
         watchdog = new System.Windows.Forms.Timer();
@@ -240,14 +279,26 @@ class MainForm : Form
         islands.Clear();
     }
 
-    private async void OnLoaded(object sender, EventArgs e)
+    private static string LocalDataDir()
     {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CityMinecraftIDE", "WebView2");
+    }
+
+    /// <summary>用指定数据目录初始化 WebView2；失败时清掉这一轮控件，返回 false 不抛异常。</summary>
+    private async System.Threading.Tasks.Task<bool> TryInitAsync(string dataDir)
+    {
+        WebView2 w = null;
         try
         {
-            string dataDir = Path.Combine(dir, ".webview2");
-            sharedEnv = await CoreWebView2Environment.CreateAsync(null, dataDir);
-            await web.EnsureCoreWebView2Async(sharedEnv);
-            CoreWebView2Settings st = web.CoreWebView2.Settings;
+            Directory.CreateDirectory(dataDir);
+            w = new WebView2();
+            w.Dock = DockStyle.Fill;
+            w.DefaultBackgroundColor = Color.FromArgb(13, 16, 20);
+            Controls.Add(w);
+
+            CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, dataDir);
+            await w.EnsureCoreWebView2Async(env);
+            CoreWebView2Settings st = w.CoreWebView2.Settings;
             st.AreDefaultContextMenusEnabled = false;
             st.AreDevToolsEnabled = false;
             st.IsStatusBarEnabled = false;
@@ -258,7 +309,7 @@ class MainForm : Form
             st.IsSwipeNavigationEnabled = false;
             st.AreDefaultScriptDialogsEnabled = false;
 
-            web.CoreWebView2.WebMessageReceived += delegate (object s, CoreWebView2WebMessageReceivedEventArgs args)
+            w.CoreWebView2.WebMessageReceived += delegate (object s, CoreWebView2WebMessageReceivedEventArgs args)
             {
                 string msg = "";
                 try { msg = args.TryGetWebMessageAsString(); } catch { }
@@ -274,19 +325,85 @@ class MainForm : Form
                 }
             };
 
-            web.CoreWebView2.NewWindowRequested += delegate (object s, CoreWebView2NewWindowRequestedEventArgs args)
+            w.CoreWebView2.NewWindowRequested += delegate (object s, CoreWebView2NewWindowRequestedEventArgs args)
             {
                 args.Handled = true;
                 try { Process.Start(args.Uri); } catch { }
             };
 
-            web.CoreWebView2.Navigate(Program.Home);
+            WebView2 old = web;
+            web = w;
+            sharedEnv = env;
+            if (old != null)
+            {
+                try { Controls.Remove(old); old.Dispose(); } catch { }
+            }
+            w.CoreWebView2.Navigate(Program.Home);
             ScanGameWindows();
+            return true;
         }
-        catch (Exception ex)
+        catch
         {
-            MessageBox.Show("界面初始化失败：" + ex.Message + "\n\n请确认已安装 WebView2 运行时。", "City Minecraft Java IDE");
+            try
+            {
+                if (w != null)
+                {
+                    if (w != web) Controls.Remove(w);
+                    w.Dispose();
+                }
+            }
+            catch { }
+            return false;
         }
+    }
+
+    /// <summary>WebView2 实在用不了：用默认浏览器打开界面，并说明原因。</summary>
+    private void FallbackToBrowser(string why)
+    {
+        Program.OpenBrowser();
+        MessageBox.Show(
+            "窗口界面初始化失败，已改用默认浏览器打开启动器界面。\n\n原因：" + why +
+            "\n\n想让窗口界面恢复：请安装 WebView2 运行时（https://developer.microsoft.com/microsoft-edge/webview2/ ，选 Evergreen Bootstrapper），装好后重新打开本程序。",
+            "City Minecraft Java IDE");
+    }
+
+    private async void OnLoaded(object sender, EventArgs e)
+    {
+        string dirData = Path.Combine(dir, ".webview2");
+
+        // 32 位 Windows 上加载不了 64 位 WebView2 加载器，直接用浏览器
+        if (!Environment.Is64BitOperatingSystem)
+        {
+            FallbackToBrowser("这台电脑是 32 位 Windows，无法加载 64 位 WebView2 加载器。");
+            return;
+        }
+
+        // 数据目录先试程序目录（兼容旧版），不行再试 %LOCALAPPDATA%（装在 Program Files 时也能写）
+        if (await TryInitAsync(dirData)) return;
+        if (await TryInitAsync(LocalDataDir())) return;
+
+        string rt = Program.WebView2RuntimeVersion();
+        if (string.IsNullOrEmpty(rt))
+        {
+            DialogResult dr = MessageBox.Show(
+                "这台电脑还没有安装 WebView2 运行时（界面依赖它）。\n\n" +
+                "点「是」自动下载安装（约 1 分钟，需要联网），装完会自动重试；\n" +
+                "点「否」用默认浏览器打开界面。",
+                "City Minecraft Java IDE", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+            if (dr == DialogResult.Yes)
+            {
+                Cursor = Cursors.WaitCursor;
+                string ierr;
+                bool ok = Program.InstallWebView2(out ierr);
+                Cursor = Cursors.Default;
+                if (ok && await TryInitAsync(LocalDataDir())) return;
+                FallbackToBrowser(ok
+                    ? "WebView2 运行时已安装，但界面仍然初始化失败（这台电脑的系统可能过旧或不支持 WebView2）。"
+                    : "WebView2 运行时自动安装失败：" + ierr);
+                return;
+            }
+        }
+        FallbackToBrowser("WebView2 初始化失败（运行时版本 " + (rt ?? "未知") + "）。");
     }
 }
 
