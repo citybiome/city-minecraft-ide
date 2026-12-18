@@ -78,6 +78,22 @@ class UninstallForm : Form
     {
         Registry.Unregister();
         Shortcuts.RemoveAll();
+        // 安全护栏：绝不能对磁盘根目录/系统目录执行 rmdir /s /q（会清掉整个盘）
+        if (Installer.IsDriveRoot(dir) || Installer.IsSensitiveDir(dir))
+        {
+            try
+            {
+                MessageBox.Show(
+                    "安装目录位于磁盘根目录或系统目录：\n" + dir +
+                    "\n\n为避免误删整个磁盘，卸载程序不会删除这个目录。\n" +
+                    "快捷方式和卸载登记已经移除。\n" +
+                    "请手动删除该目录下属于本程序的文件和文件夹（CityIDE.exe、Uninstall.exe、server.py、web、packs、runtime、.webview2、workspace 等）。",
+                    "卸载 City Minecraft Java IDE", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            catch { }
+            Close();
+            return;
+        }
         // 启动器可能还开着（CityIDE.exe + Python 后端），占着文件，先结束掉再删目录
         try
         {
