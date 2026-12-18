@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """
 把 repo/ 推到 GitHub（走 REST API，不需要网页/git）。
 
@@ -17,9 +17,9 @@ BRANCH = os.environ.get("GH_BRANCH", "main")
 TOKEN = os.environ.get("GH_TOKEN", "").strip()
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))       # repo/
 DIST = os.path.join(os.path.dirname(ROOT), "dist")
-TAG = os.environ.get("RELEASE_TAG", "v1.2.1")
-ASSET = os.environ.get("RELEASE_ASSET", os.path.join(DIST, "CityMinecraft-IDE-1.2.1-Setup.exe"))
-NOTES = os.environ.get("RELEASE_NOTES", os.path.join(ROOT, "RELEASE-1.2.1.md"))
+TAG = os.environ.get("RELEASE_TAG", "v1.2.2")
+ASSET = os.environ.get("RELEASE_ASSET", os.path.join(DIST, "CityMinecraft-IDE-1.2.2-Setup.exe"))
+NOTES = os.environ.get("RELEASE_NOTES", os.path.join(ROOT, "RELEASE-1.2.2.md"))
 
 API = "https://api.github.com"
 SKIP_DIRS = {".git", "node_modules", "__pycache__"}
