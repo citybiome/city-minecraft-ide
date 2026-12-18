@@ -19,12 +19,20 @@
 
 ## 装
 
-- **Gitee 下载（国内直连）**：[Releases · v1.2.1](https://gitee.com/citybiome-mcide/city-minecraft-ide/releases/tag/v1.2.1)
+- **Gitee 下载（国内直连）**：[Releases · v1.2.2](https://gitee.com/citybiome-mcide/city-minecraft-ide/releases/tag/v1.2.2)
 - **GitHub 备用**：[Releases](https://github.com/citybiome/city-minecraft-ide/releases)
 
-下载 `CityMinecraft-IDE-1.2.1-Setup.exe`，双击安装，不需要管理员权限，自带 Python 和 WebView2 运行时。
+下载 `CityMinecraft-IDE-1.2.2-Setup.exe`，双击安装，不需要管理员权限，自带 Python 和 WebView2 运行时。
 
 官网宣传页：https://city-minecraft-ide.netlify.app/
+
+## 卸载
+
+- 开始菜单 → `City Minecraft Java IDE` → **卸载**
+- 或 Windows「设置 → 应用 → City Minecraft Java IDE → 卸载」
+- 或启动器「设置 → 卸载本程序」
+
+只删程序文件和快捷方式，`.minecraft` 里的存档、模组、日志不会动。
 
 ## 从源码构建
 
