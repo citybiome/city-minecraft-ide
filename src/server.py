@@ -2891,7 +2891,7 @@ def search_project(q: str, limit: int = 60) -> list:
 
 
 # --------------------------------------------------------------------------- update
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 DEFAULT_UPDATE_REPO = "citybiome/city-minecraft-ide"
 DEFAULT_UPDATE_MIRROR = "citybiome-mcide/city-minecraft-ide"   # Gitee 国内镜像
 
