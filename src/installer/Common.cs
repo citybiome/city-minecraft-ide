@@ -14,7 +14,7 @@ using System.Windows.Forms;
 static class Installer
 {
     const string AppName = "City Minecraft Java IDE";
-    public const string Version = "1.2.3";
+    public const string Version = "1.2.4";
     public const string RegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\CityMinecraftIDE";
 
     [STAThread]
@@ -55,6 +55,8 @@ static class Installer
             return;
         }
 
+        dir = NormalizeDir(dir);
+
         if (silent)
         {
             if (dir == null) dir = DefaultDir();
@@ -85,6 +87,79 @@ public static string DefaultDir()
     {
         return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                             "CityMinecraftIDE");
+    }
+
+    /// <summary>规范化安装目录：绝不允许装到磁盘根目录（D:\ ），否则卸载时可能误删整个盘。</summary>
+    public static string NormalizeDir(string dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir)) return DefaultDir();
+        string raw = dir.Trim().Trim('"').Trim();
+        if (raw.Length == 0) return DefaultDir();
+        if (raw.Length >= 2 && char.IsLetter(raw[0]) && raw[1] == ':' &&
+            (raw.Length == 2 || (raw.Length == 3 && (raw[2] == '\\' || raw[2] == '/'))))
+            raw = raw.Substring(0, 2) + "\\CityMinecraftIDE";
+        string full;
+        try { full = Path.GetFullPath(raw); } catch { return DefaultDir(); }
+        full = full.TrimEnd('\\', '/');
+        string root = null;
+        try { root = Path.GetPathRoot(full); } catch { }
+        if (root != null && string.Equals(full, root.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+            full = Path.Combine(root, "CityMinecraftIDE");
+        return full;
+    }
+
+    /// <summary>磁盘根目录或系统敏感目录：卸载时绝不能对整个目录 rmdir /s /q。</summary>
+    public static bool IsDriveRoot(string dir)
+    {
+        try
+        {
+            string full = Path.GetFullPath(dir).TrimEnd('\\', '/');
+            string root = Path.GetPathRoot(full);
+            if (root == null) return true;
+            return string.Equals(full, root.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return true; }
+    }
+
+    public static bool IsSensitiveDir(string dir)
+    {
+        try
+        {
+            string full = Path.GetFullPath(dir).TrimEnd('\\', '/');
+            string root = Path.GetPathRoot(full);
+            if (root != null && string.Equals(full, root.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)) return true;
+            string[] guarded = {
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                Path.GetTempPath().TrimEnd('\\'),
+            };
+            foreach (string g in guarded)
+            {
+                if (string.IsNullOrEmpty(g)) continue;
+                if (string.Equals(full, g.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            string parent = Path.GetDirectoryName(full);
+            if (parent != null && root != null &&
+                string.Equals(parent.TrimEnd('\\', '/'), root.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+            {
+                string leaf = Path.GetFileName(full);
+                if (string.Equals(leaf, "Windows", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(leaf, "Users", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(leaf, "Program Files", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(leaf, "Program Files (x86)", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(leaf, "System Volume Information", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(leaf, "$Recycle.Bin", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+        catch { return true; }
     }
 }
 
