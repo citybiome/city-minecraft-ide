@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
 把 repo/ 推到 GitHub（走 REST API，不需要网页/git）。
 
@@ -97,7 +97,7 @@ def main():
         return 0
 
     for rel, full, raw in changed:
-        payload = {"message": f"update {rel} (v1.2.1)", "content": base64.b64encode(raw).decode(), "branch": BRANCH}
+        payload = {"message": f"update {rel} ({TAG})", "content": base64.b64encode(raw).decode(), "branch": BRANCH}
         if rel in rem:
             payload["sha"] = rem[rel]
         call("PUT", f"/repos/{OWNER}/{REPO}/contents/{urllib.parse.quote(rel)}", payload)
@@ -108,16 +108,24 @@ def main():
     if os.path.exists(NOTES):
         body = open(NOTES, encoding="utf-8").read()
     print("\n处理 release", TAG)
+    rel_name = TAG
+    first_line = body.strip().splitlines()[0] if body.strip() else ""
+    if first_line.startswith("## "):
+        nm = first_line[3:].strip()
+        if "Java IDE " in nm:
+            nm = nm.split("Java IDE ", 1)[1]
+        if nm.startswith("v"):
+            rel_name = nm
     rels = call("GET", f"/repos/{OWNER}/{REPO}/releases?per_page=20")
     exist = next((r for r in rels if r["tag_name"] == TAG), None)
     if exist:
         rel_obj = call("PATCH", f"/repos/{OWNER}/{REPO}/releases/{exist['id']}",
-                       {"tag_name": TAG, "name": "v1.2.1 · 元旦资源包", "body": body})
+                       {"tag_name": TAG, "name": rel_name, "body": body})
         print("  已存在，更新内容 id =", rel_obj["id"])
     else:
         rel_obj = call("POST", f"/repos/{OWNER}/{REPO}/releases",
                        {"tag_name": TAG, "target_commitish": BRANCH,
-                        "name": "v1.2.1 · 元旦资源包", "body": body,
+                        "name": rel_name, "body": body,
                         "draft": False, "prerelease": False})
         print("  已新建 id =", rel_obj["id"])
 
