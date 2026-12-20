@@ -10,6 +10,8 @@
 - **原生桌面程序**：WinForms + WebView2 外壳，没有地址栏、没有浏览器痕迹
 - **内置编译器**：直接调 JDK 的 `javac` / `java`，编译、打包、运行全在界面里
 - **启动器**：下载任意 Minecraft 版本、装 Fabric / Forge / NeoForge / Quilt / OptiFine、启动、自动诊断
+- **下载镜像**：版本清单、版本 json、客户端 jar、库、资源、加载器配置与安装器全部优先走 BMCLAPI 国内镜像，失败自动回退官方
+- **加载器一条龙**：装 Fabric / Forge / NeoForge / Quilt / OptiFine 会自动先下基础原版，再装 loader 并运行安装器，失败会把原因显示出来
 - **联机**：开房间自动抓局域网端口、扫描附近世界、一键直连、UPnP 公网映射；红石联机可从 Modrinth 一键装
 - **Java 运行时**：下载走国内镜像（清华 TUNA / 华为云），前一个挂了自动退 Adoptium 官方
 - **模组工坊**：解析 jar、解包到工程、`javap` 反编译看字节码、检查模组依赖
@@ -20,10 +22,10 @@
 
 ## 装
 
-- **Gitee 下载（国内直连）**：[Releases · v1.2.4](https://gitee.com/citybiome-mcide/city-minecraft-ide/releases/tag/v1.2.4)
+- **Gitee 下载（国内直连）**：[Releases · v1.2.5](https://gitee.com/citybiome-mcide/city-minecraft-ide/releases/tag/v1.2.5)
 - **GitHub 备用**：[Releases](https://github.com/citybiome/city-minecraft-ide/releases)
 
-下载 `CityMinecraft-IDE-1.2.4-Setup.exe`，双击安装，不需要管理员权限，自带 Python；WebView2 运行时缺失时会自动下载安装，装不上就用默认浏览器打开界面。
+下载 `CityMinecraft-IDE-1.2.5-Setup.exe`，双击安装，不需要管理员权限，自带 Python；WebView2 运行时缺失时会自动下载安装，装不上就用默认浏览器打开界面。
 
 官网宣传页：https://city-minecraft-ide.netlify.app/
 
