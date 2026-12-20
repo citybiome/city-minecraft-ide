@@ -844,11 +844,11 @@ const CAT_HINT = {
 };
 const LOADER_TIP = {
   vanilla: "原版：下载客户端、依赖库和资源文件，下完直接能启动。",
-  fabric: "Fabric：直接生成可启动版本，最省事。",
-  quilt: "Quilt：和 Fabric 类似，也是直接生成版本。",
-  forge: "Forge：下载官方安装器，下完点「运行安装器」。",
-  neoforge: "NeoForge：同 Forge，需要跑一次安装器。",
-  optifine: "OptiFine：下载安装器后运行，选 Install 即可。OptiFine 只支持部分老版本。",
+  fabric: "Fabric：自动装基础原版 + Fabric，生成可启动版本，最省事。",
+  quilt: "Quilt：自动装基础原版 + Quilt，生成可启动版本。",
+  forge: "Forge：自动装基础原版，下载并运行官方安装器，装完列表里会多出一个 Forge 版本。",
+  neoforge: "NeoForge：自动装基础原版，下载并运行官方安装器，装完列表里会多出一个 NeoForge 版本。",
+  optifine: "OptiFine：自动装基础原版和安装器，然后弹出 OptiFine 安装窗口，点 Install 即可。只支持部分老版本。",
 };
 
 let dlCat = "vanilla";
@@ -910,17 +910,18 @@ function versionRow(v) {
   const badge = v.type === "release" ? "release" : v.type === "snapshot" ? "snapshot" : "old";
   row.innerHTML = `
     <div class="vrow-left">
-      <div class="vrow-id">${v.id}<span class="badge ${badge}">${v.type}</span>
+      <div class="vrow-id">${v.id}<span class="badge ${v.custom ? "loader" : badge}">${v.custom ? "加载器" : v.type}</span>
         ${v.installed ? '<span class="badge ok">已安装</span>' : v.json_only ? '<span class="badge warn">缺客户端</span>' : ""}</div>
       <div class="vrow-sub">${v.release || ""}${v.installed ? " · " + (v.jar_size / 1048576).toFixed(1) + " MB" : ""}</div>
     </div>
     <div class="vrow-right">
       ${v.installed ? '<button class="ghost" data-act="launch">启动</button>' : ""}
-      <button class="primary" data-act="install">${v.installed ? "重装 / 加加载器" : "安装"}</button>
+      ${v.custom ? "" : `<button class="primary" data-act="install">${v.installed ? "重装 / 加加载器" : "安装"}</button>`}
     </div>`;
-  row.querySelector('[data-act="install"]').onclick = () => { state.selected = v.id; openInstall(v); };
+  const installBtn = row.querySelector('[data-act="install"]');
+  if (installBtn) installBtn.onclick = (e) => { e.stopPropagation(); state.selected = v.id; openInstall(v); };
   row.querySelector('[data-act="launch"]')?.addEventListener("click", (e) => { e.stopPropagation(); launchVersion(v.id); });
-  row.onclick = () => openInstall(v);
+  row.onclick = v.custom ? () => { if (v.installed) launchVersion(v.id); } : () => openInstall(v);
   return row;
 }
 
@@ -936,10 +937,11 @@ function renderVersionGroups() {
   }
   const latestIds = new Set((state.latestIds || []).slice(0, 2));
   const groups = [
-    ["最新版本", list.filter((v) => latestIds.has(v.id))],
-    ["正式版", list.filter((v) => v.type === "release" && !latestIds.has(v.id))],
+    ["已装的加载器版本", list.filter((v) => v.custom)],
+    ["最新版本", list.filter((v) => !v.custom && latestIds.has(v.id))],
+    ["正式版", list.filter((v) => !v.custom && v.type === "release" && !latestIds.has(v.id))],
     ["快照 / 预览版", list.filter((v) => v.type === "snapshot")],
-    ["远古版本", list.filter((v) => v.type !== "release" && v.type !== "snapshot")],
+    ["远古版本", list.filter((v) => !v.custom && v.type !== "release" && v.type !== "snapshot")],
   ];
   box.innerHTML = "";
   let isFirst = true;
@@ -1038,7 +1040,7 @@ async function startInstall() {
     notifyIsland("activity");
     $("#installTip").textContent = loader === "vanilla"
       ? "正在下载，进度看底部状态栏；完成后回列表点「启动」。"
-      : "正在下载，完成后会提示你运行安装器。";
+      : "正在自动下载基础版本 + " + loader + "，并运行安装器；进度看底部状态栏，装完后回列表点「启动」。";
     startPolling();
   } finally {
     btn.disabled = false;
