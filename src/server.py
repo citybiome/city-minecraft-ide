@@ -1,4 +1,4 @@
-﻿"""Jiang's Java IDE - local backend (stdlib only)."""
+"""Jiang's Java IDE - local backend (stdlib only)."""
 from __future__ import annotations
 
 import http.client
@@ -77,7 +77,10 @@ def log_line(text: str) -> None:
             STATE["log"] = STATE["log"][-400:]
 
 
-def set_progress(task=None, done=None, total=None, message=None, running=None, error=None):
+_UNSET = object()
+
+
+def set_progress(task=None, done=None, total=None, message=None, running=None, error=_UNSET):
     with PROGRESS_LOCK:
         if task is not None:
             STATE["task"] = task
@@ -89,8 +92,30 @@ def set_progress(task=None, done=None, total=None, message=None, running=None, e
             STATE["message"] = message
         if running is not None:
             STATE["running"] = running
-        if error is not None:
+        if error is not _UNSET:
             STATE["error"] = error
+
+
+def start_task(fn, *args, **kwargs):
+    """后台跑下载/安装任务：异常都会复位进度并显示错误，界面不会一直卡在「下载中」。"""
+    def runner():
+        try:
+            fn(*args, **kwargs)
+        except Exception as exc:
+            log_line(f"任务失败：{exc}")
+            try:
+                import traceback
+                log_line(traceback.format_exc().strip().splitlines()[-1])
+            except Exception:
+                pass
+            set_progress(running=False, error=str(exc), message="失败")
+        finally:
+            with PROGRESS_LOCK:
+                STATE["running"] = False
+
+    t = threading.Thread(target=runner, daemon=True)
+    t.start()
+    return t
 
 
 def http_json(url: str, timeout: int = HTTP_TIMEOUT) -> dict:
@@ -382,20 +407,65 @@ def version_manifest(force: bool = False) -> dict:
 
 def installed_info(vid: str) -> dict:
     vdir = mc_dir() / "versions" / vid
+    jpath = vdir / f"{vid}.json"
     jar = vdir / f"{vid}.jar"
+    # 加载器版本没有自己的 jar，使用 inheritsFrom 父版本的 jar
+    if not jar.exists() and jpath.exists():
+        try:
+            meta = json.loads(jpath.read_text("utf-8"))
+            parent = meta.get("inheritsFrom")
+            if parent and (mc_dir() / "versions" / parent / f"{parent}.jar").exists():
+                jar = mc_dir() / "versions" / parent / f"{parent}.jar"
+        except Exception:
+            pass
     return {
-        "json": (vdir / f"{vid}.json").exists(),
+        "json": jpath.exists(),
         "jar": jar.exists(),
         "jar_size": jar.stat().st_size if jar.exists() else 0,
         "mods_count": len(list((mc_dir() / "mods").glob("*.jar"))) if (mc_dir() / "mods").exists() else 0,
     }
 
 
+def local_extra_versions() -> list:
+    """versions/ 目录里装的加载器版本（Fabric/Forge/NeoForge/Quilt/OptiFine 等），
+    它们不在 Mojang manifest 里，但要能在版本列表、启动下拉里选到。"""
+    out = []
+    vroot = mc_dir() / "versions"
+    if not vroot.exists():
+        return out
+    for d in sorted(vroot.iterdir(), key=lambda p: p.name.lower()):
+        if not d.is_dir():
+            continue
+        vid = d.name
+        jpath = d / f"{vid}.json"
+        if not jpath.exists():
+            continue
+        try:
+            meta = json.loads(jpath.read_text("utf-8"))
+        except Exception:
+            continue
+        if not meta.get("inheritsFrom"):
+            continue
+        info = installed_info(vid)
+        out.append({
+            "id": vid,
+            "type": "loader",
+            "release": (meta.get("releaseTime") or "")[:10],
+            "installed": info["jar"],
+            "json_only": not info["jar"],
+            "jar_size": info["jar_size"],
+            "custom": True,
+        })
+    return sorted(out, key=lambda x: x["id"].lower(), reverse=True)
+
+
 def list_versions(force: bool = False) -> dict:
     m = version_manifest(force)
     out = []
+    seen = set()
     for v in m["versions"]:
         vid = v["id"]
+        seen.add(vid)
         info = installed_info(vid)
         out.append({
             "id": vid,
@@ -405,10 +475,12 @@ def list_versions(force: bool = False) -> dict:
             "json_only": info["json"] and not info["jar"],
             "jar_size": info["jar_size"],
         })
-    return {"latest": m.get("latest", {}), "versions": out}
+    extras = [x for x in local_extra_versions() if x["id"] not in seen]
+    return {"latest": m.get("latest", {}), "versions": extras + out}
 
 
-def download_version(vid: str, with_assets: bool = False) -> None:
+def download_version(vid: str, with_assets: bool = False, keep_running: bool = False,
+                     raise_on_error: bool = False) -> None:
     try:
         set_progress(task=f"下载 {vid}", done=0, total=0, message="获取版本信息", running=True, error=None)
         m = version_manifest()
@@ -496,7 +568,8 @@ def download_version(vid: str, with_assets: bool = False) -> None:
             if ai:
                 idx_path = mc_dir() / "assets" / "indexes" / f"{ai['id']}.json"
                 if not idx_path.exists():
-                    download(ai["url"], idx_path, f"assets/{ai['id']}.json")
+                    idx_urls = ordered(ai["url"], f"{BMCL}/v1/packages/{ai.get('sha1', '')}/{ai['id']}.json")
+                    download(idx_urls[0], idx_path, f"assets/{ai['id']}.json", fallbacks=idx_urls[1:])
                 index = json.loads(idx_path.read_text("utf-8"))
                 objects = index.get("objects", {})
                 total = len(objects)
@@ -504,17 +577,21 @@ def download_version(vid: str, with_assets: bool = False) -> None:
                 items = []
                 for key, obj in objects.items():
                     h = obj["hash"]
-                    # 资源文件走官方 CDN：BMCLAPI 每小时有请求数上限，几千个文件会被限速
-                    items.append(([f"https://resources.download.minecraft.net/{h[:2]}/{h}",
-                                   f"{BMCL}/assets/{h[:2]}/{h}"],
+                    items.append((ordered(f"https://resources.download.minecraft.net/{h[:2]}/{h}",
+                                          f"{BMCL}/assets/{h[:2]}/{h}"),
                                   mc_dir() / "assets" / "objects" / h[:2] / h))
                 asset_errors = parallel_download(items, "资源", workers=24)
                 log_line(f"资源完成 {total} 个，失败 {len(asset_errors)} 个")
 
-        set_progress(running=False, message="完成", done=1, total=1)
+        if keep_running:
+            set_progress(message="完成", done=1, total=1)
+        else:
+            set_progress(running=False, message="完成", done=1, total=1)
         log_line(f"{vid} 下载完成")
     except Exception as exc:
         log_line(f"下载失败: {exc}")
+        if raise_on_error:
+            raise
         set_progress(running=False, error=str(exc), message="失败")
 
 
@@ -559,68 +636,166 @@ def forge_versions(mc: str) -> list:
     return picked[:30]
 
 
-def install_fabric(mc: str, loader: str) -> dict:
-    set_progress(task=f"安装 Fabric {loader}", running=True, message="获取配置", error=None, done=0, total=1)
-    prof = http_json(f"https://meta.fabricmc.net/v2/versions/loader/{mc}/{loader}/profile/json", timeout=25)
-    vid = prof["id"]
-    vdir = mc_dir() / "versions" / vid
-    vdir.mkdir(parents=True, exist_ok=True)
-    (vdir / f"{vid}.json").write_text(json.dumps(prof, indent=2), "utf-8")
+LOADER_MIRROR = BMCL + "/maven/"
 
-    libs = prof.get("libraries", [])
-    for i, lib in enumerate(libs, 1):
-        name = lib.get("name", "")
-        parts = name.split(":")
-        if len(parts) < 3:
+
+def ensure_launcher_profiles() -> None:
+    """Forge/NeoForge 安装器要求 .minecraft/launcher_profiles.json 存在。"""
+    p = mc_dir() / "launcher_profiles.json"
+    if not p.exists():
+        p.write_text(json.dumps({"profiles": {}, "version": 3}, indent=2), "utf-8")
+
+
+def ensure_base_version(mc: str) -> None:
+    """确保原版基础版本（json/client jar/依赖/natives/资源）已经装上，加载器才能启动。"""
+    vdir = mc_dir() / "versions" / mc
+    if not (vdir / f"{mc}.json").exists() or not (vdir / f"{mc}.jar").exists():
+        set_progress(message=f"下载基础版本 {mc}")
+        download_version(mc, with_assets=True, keep_running=True, raise_on_error=True)
+    else:
+        set_progress(message=f"基础版本 {mc} 已存在")
+
+
+def _run_installer_java(java: str, jar: Path, extra_args: list, label: str, timeout: int = 1800) -> int:
+    """阻塞运行安装器，输出写到日志，返回退出码。"""
+    log_line(f"[{label}] 运行安装器 {jar.name} {' '.join(extra_args)}")
+    proc = subprocess.Popen([java, "-jar", str(jar)] + extra_args,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            encoding="utf-8", errors="ignore", cwd=str(ROOT))
+    timer = threading.Timer(timeout, lambda: proc.kill())
+    timer.daemon = True
+    timer.start()
+    try:
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line:
+                log_line(f"[{label}] {line}")
+        rc = proc.wait()
+    finally:
+        timer.cancel()
+    log_line(f"[{label}] 安装器退出码 {rc}")
+    return rc
+
+
+def _find_installed_version(mc: str, kind: str) -> str:
+    """找安装器装出来的版本 id：versions/*.json 中 inheritsFrom==mc 且目录名含 kind。"""
+    vroot = mc_dir() / "versions"
+    if not vroot.exists():
+        return ""
+    candidates = []
+    for d in vroot.iterdir():
+        if not d.is_dir() or kind.lower() not in d.name.lower():
             continue
-        group, artifact, version = parts[0], parts[1], parts[2]
-        classifier = parts[3] if len(parts) > 3 else ""
-        rel = Path(*group.split(".")) / artifact / version / f"{artifact}-{version}{'-' + classifier if classifier else ''}.jar"
-        url = lib.get("url", "https://maven.fabricmc.net/")
-        if not url.endswith("/"):
-            url += "/"
-        target = mc_dir() / "libraries" / rel
-        if not target.exists():
+        jp = d / f"{d.name}.json"
+        if not jp.exists():
+            continue
+        try:
+            meta = json.loads(jp.read_text("utf-8"))
+        except Exception:
+            continue
+        if meta.get("inheritsFrom") == mc:
+            candidates.append((jp.stat().st_mtime, d.name))
+    if not candidates:
+        return ""
+    candidates.sort(reverse=True)
+    return candidates[0][1]
+
+
+def install_fabric(mc: str, loader: str) -> dict:
+    set_progress(task=f"安装 Fabric {loader}", running=True, message="检查基础版本", error=None, done=0, total=1)
+    try:
+        ensure_base_version(mc)
+        set_progress(message="获取 Fabric 配置")
+        prof_urls = ordered(f"https://meta.fabricmc.net/v2/versions/loader/{mc}/{loader}/profile/json",
+                            f"{BMCL}/fabric-meta/v2/versions/loader/{mc}/{loader}/profile/json")
+        prof = None
+        last = None
+        for u in prof_urls:
             try:
-                download(url + rel.as_posix(), target, name)
+                prof = http_json(u, timeout=25)
+                break
             except Exception as exc:
-                log_line(f"Fabric 依赖失败 {name}: {exc}")
-        set_progress(done=i, total=len(libs), message=f"Fabric 依赖 {i}/{len(libs)}")
-    log_line(f"Fabric {loader} 安装完成 -> {vid}")
-    set_progress(running=False, message="完成", done=1, total=1)
-    return {"ok": True, "versionId": vid}
+                last = exc
+                log_line(f"Fabric 配置下载失败 {u}: {exc}")
+        if prof is None:
+            raise RuntimeError(f"拿不到 Fabric {loader} 的配置（可能该版本还没发布 Fabric）：{last}")
+        vid = prof["id"]
+        vdir = mc_dir() / "versions" / vid
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / f"{vid}.json").write_text(json.dumps(prof, indent=2), "utf-8")
+
+        libs = prof.get("libraries", [])
+        failed = []
+        for i, lib in enumerate(libs, 1):
+            name = lib.get("name", "")
+            parts = name.split(":")
+            if len(parts) < 3:
+                continue
+            group, artifact, version = parts[0], parts[1], parts[2]
+            classifier = parts[3] if len(parts) > 3 else ""
+            rel = Path(*group.split(".")) / artifact / version / f"{artifact}-{version}{'-' + classifier if classifier else ''}.jar"
+            url = lib.get("url") or "https://maven.fabricmc.net/"
+            if not url.endswith("/"):
+                url += "/"
+            target = mc_dir() / "libraries" / rel
+            if not target.exists():
+                urls = ordered(url + rel.as_posix(), f"{BMCL}/maven/{rel.as_posix()}")
+                try:
+                    download(urls[0], target, name, fallbacks=urls[1:])
+                except Exception as exc:
+                    log_line(f"Fabric 依赖失败 {name}: {exc}")
+                    failed.append(name)
+            set_progress(done=i, total=len(libs), message=f"Fabric 依赖 {i}/{len(libs)}")
+        if failed:
+            raise RuntimeError(f"Fabric 依赖有 {len(failed)} 个没下来（例如 {failed[0]}），请检查网络后重试")
+        log_line(f"Fabric {loader} 安装完成 -> {vid}")
+        set_progress(running=False, message="完成", done=1, total=1)
+        return {"ok": True, "versionId": vid}
+    except Exception as exc:
+        log_line(f"Fabric 安装失败: {exc}")
+        set_progress(running=False, error=str(exc), message="失败")
+        return {"ok": False, "error": str(exc)}
 
 
 def install_forge(mc: str, full: str) -> dict:
-    set_progress(task=f"下载 Forge {full}", running=True, message="下载安装器", error=None, done=0, total=1)
-    vdir = mc_dir() / "versions" / f"forge-{full}"
-    vdir.mkdir(parents=True, exist_ok=True)
-    jar = vdir / f"forge-{full}-installer.jar"
-    url = f"https://maven.minecraftforge.net/net/minecraftforge/forge/{full}/forge-{full}-installer.jar"
-    download(url, jar, "forge-installer.jar")
-    log_line(f"Forge 安装器已下载: {jar}")
-    set_progress(running=False, message="安装器已就绪", done=1, total=1)
-    return {"ok": True, "installer": str(jar)}
+    set_progress(task=f"安装 Forge {full}", running=True, message="检查基础版本", error=None, done=0, total=1)
+    try:
+        ensure_base_version(mc)
+        ensure_launcher_profiles()
+        vdir = mc_dir() / "versions" / f"forge-{full}"
+        vdir.mkdir(parents=True, exist_ok=True)
+        jar = vdir / f"forge-{full}-installer.jar"
+        if not jar.exists():
+            set_progress(message="下载 Forge 安装器")
+            urls = ordered(f"https://maven.minecraftforge.net/net/minecraftforge/forge/{full}/forge-{full}-installer.jar",
+                           f"{BMCL}/maven/net/minecraftforge/forge/{full}/forge-{full}-installer.jar")
+            download(urls[0], jar, "forge-installer.jar", fallbacks=urls[1:])
+        log_line(f"Forge 安装器已下载: {jar}")
+        java = pick_java(21)
+        if not java:
+            raise RuntimeError("找不到可用的 Java（Forge 安装器需要 Java 21）")
+        set_progress(message="运行 Forge 安装器")
+        rc = _run_installer_java(java, jar, ["--installClient", str(mc_dir()), "--mirror", LOADER_MIRROR], "forge")
+        if rc != 0:
+            log_line("Forge 安装器镜像模式失败，改用官方源重试")
+            rc = _run_installer_java(java, jar, ["--installClient", str(mc_dir())], "forge")
+        if rc != 0:
+            raise RuntimeError(f"Forge 安装器失败（退出码 {rc}），请查看日志")
+        vid = _find_installed_version(mc, "forge") or f"{mc}-forge-{full[len(mc) + 1:]}"
+        set_progress(running=False, message="完成", done=1, total=1)
+        log_line(f"Forge {full} 安装完成 -> {vid}")
+        return {"ok": True, "versionId": vid, "installer": str(jar)}
+    except Exception as exc:
+        log_line(f"Forge 安装失败: {exc}")
+        set_progress(running=False, error=str(exc), message="失败")
+        return {"ok": False, "error": str(exc)}
 
 
 def run_forge_installer(full: str) -> dict:
-    jar = mc_dir() / "versions" / f"forge-{full}" / f"forge-{full}-installer.jar"
-    if not jar.exists():
-        return {"ok": False, "error": "安装器不存在，请先下载"}
-    java = pick_java(21)
-    if not java:
-        return {"ok": False, "error": "找不到可用的 Java"}
-    proc = subprocess.Popen(
-        [java, "-jar", str(jar), "--installClient", str(mc_dir())],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="ignore",
-        cwd=str(ROOT),
-    )
-    def pump():
-        for line in proc.stdout:
-            log_line("[forge] " + line.rstrip())
-        log_line(f"[forge] 安装器退出码 {proc.wait()}")
-    threading.Thread(target=pump, daemon=True).start()
-    return {"ok": True}
+    mc = full.split("-", 1)[0] if "-" in full else ""
+    if not mc:
+        return {"ok": False, "error": "版本格式不对"}
+    return install_forge(mc, full)
 
 
 # --------------------------------------------------------------------------- java
@@ -628,19 +803,36 @@ def java_build(path: str) -> dict | None:
     exe = Path(path)
     if not exe.exists():
         return None
+    ver = ""
+    # 先读 JDK 自带的 release 文件，避免每个候选都起一次 java -version（慢）
     try:
-        out = subprocess.run([str(exe), "-version"], capture_output=True, text=True, timeout=15,
-                             encoding="utf-8", errors="ignore")
-        text = (out.stderr or "") + (out.stdout or "")
-        m = re.search(r'version "([^"]+)"', text)
-        ver = m.group(1) if m else "?"
-        major = re.match(r"1\.(\d+)", ver) or re.match(r"(\d+)", ver)
-        return {"path": str(exe), "version": ver, "major": int(major.group(1)) if major else 0}
+        rels = exe.parent.parent / "release"
+        if rels.exists():
+            m = re.search(r'^JAVA_VERSION="([^"]+)"', rels.read_text("utf-8", "ignore"), re.M)
+            if m:
+                ver = m.group(1)
     except Exception:
-        return None
+        ver = ""
+    if not ver:
+        try:
+            out = subprocess.run([str(exe), "-version"], capture_output=True, text=True, timeout=8,
+                                 encoding="utf-8", errors="ignore")
+            text = (out.stderr or "") + (out.stdout or "")
+            m = re.search(r'version "([^"]+)"', text)
+            ver = m.group(1) if m else "?"
+        except Exception:
+            return None
+    major = re.match(r"1\.(\d+)", ver) or re.match(r"(\d+)", ver)
+    return {"path": str(exe), "version": ver, "major": int(major.group(1)) if major else 0}
+
+
+_JAVA_CACHE = {"t": 0.0, "list": []}
 
 
 def find_javas() -> list:
+    now = time.time()
+    if _JAVA_CACHE["list"] and now - _JAVA_CACHE["t"] < 120:
+        return list(_JAVA_CACHE["list"])
     found = []
     candidates = []
     for base in [Path("C:/Program Files/Java"), Path("C:/Program Files/Eclipse Adoptium"),
@@ -672,6 +864,8 @@ def find_javas() -> list:
                         found.append(info)
                     break
     found.sort(key=lambda x: x["major"], reverse=True)
+    _JAVA_CACHE["t"] = time.time()
+    _JAVA_CACHE["list"] = list(found)
     return found
 
 
@@ -992,13 +1186,19 @@ def merge_version(vid: str, seen=None) -> dict:
         merged["id"] = data.get("id", vid)
         merged["mainClass"] = data.get("mainClass", parent.get("mainClass"))
         merged["libraries"] = parent.get("libraries", []) + data.get("libraries", [])
-        merged["arguments"] = data.get("arguments", parent.get("arguments"))
+        pargs = parent.get("arguments") or {}
+        dargs = data.get("arguments") or {}
+        merged["arguments"] = {
+            "jvm": list(pargs.get("jvm") or []) + list(dargs.get("jvm") or []),
+            "game": list(pargs.get("game") or []) + list(dargs.get("game") or []),
+        }
         if "minecraftArguments" in data:
             merged["minecraftArguments"] = data["minecraftArguments"]
         merged["assetIndex"] = data.get("assetIndex", parent.get("assetIndex"))
         merged["assets"] = data.get("assets", parent.get("assets"))
         merged["downloads"] = parent.get("downloads", {})
         merged["javaVersion"] = data.get("javaVersion", parent.get("javaVersion"))
+        merged["inheritsFrom"] = parent_id
         return merged
     return data
 
@@ -1082,8 +1282,10 @@ def ensure_assets(vid: str, data: dict) -> int:
     idx_path.parent.mkdir(parents=True, exist_ok=True)
     if not idx_path.exists():
         try:
-            raw = http_bytes_any(ordered(f"https://piston-meta.mojang.com/v1/packages/{idx_id}.json",
-                                         f"{BMCL}/assets/indexes/{idx_id}.json"), timeout=30)
+            sha1 = ai.get("sha1", "")
+            idx_urls = ordered(f"https://piston-meta.mojang.com/v1/packages/{sha1}/{idx_id}.json",
+                               f"{BMCL}/v1/packages/{sha1}/{idx_id}.json")
+            raw = http_bytes_any(idx_urls, timeout=30)
             idx_path.write_bytes(raw)
         except Exception as exc:
             log_line(f"取资源索引失败：{exc}")
@@ -1099,8 +1301,8 @@ def ensure_assets(vid: str, data: dict) -> int:
         h = obj["hash"]
         dest = root / h[:2] / h
         if not dest.exists():
-            items.append(([f"https://resources.download.minecraft.net/{h[:2]}/{h}",
-                           f"{BMCL}/assets/{h[:2]}/{h}"], dest))
+            items.append((ordered(f"https://resources.download.minecraft.net/{h[:2]}/{h}",
+                                  f"{BMCL}/assets/{h[:2]}/{h}"), dest))
     if items:
         set_progress(running=True, task="启动准备", done=0, total=len(items), message="检查资源完整性")
         try:
@@ -1239,25 +1441,100 @@ def ensure_newyear_pack(game_dir: Path) -> None:
         log_line(f"配置元旦资源包失败：{exc}")
 
 
+def lib_rel_path(lib: dict) -> str:
+    """没有 downloads.artifact 的库（Fabric/Quilt 的 profile json 常见），按 Maven 坐标推路径。"""
+    name = lib.get("name", "")
+    ext = "jar"
+    if "@" in name:
+        name, ext = name.split("@", 1)
+    parts = name.split(":")
+    if len(parts) < 3:
+        return ""
+    group, artifact, version = parts[0], parts[1], parts[2]
+    classifier = parts[3] if len(parts) > 3 and parts[3] else ""
+    fn = f"{artifact}-{version}" + (f"-{classifier}" if classifier else "") + "." + ext
+    return "/".join(group.split(".") + [artifact, version, fn])
+
+
+def version_jar_path(vid: str) -> Path:
+    """找版本要用的客户端 jar：自身没有就顺着 inheritsFrom 往上找。"""
+    cur = vid
+    seen = set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        p = mc_dir() / "versions" / cur / f"{cur}.jar"
+        if p.exists():
+            return p
+        jp = mc_dir() / "versions" / cur / f"{cur}.json"
+        if not jp.exists():
+            break
+        try:
+            cur = json.loads(jp.read_text("utf-8")).get("inheritsFrom")
+        except Exception:
+            break
+    return mc_dir() / "versions" / vid / f"{vid}.jar"
+
+
+def _sub_placeholder(s: str, subs: dict) -> str:
+    for k, v in subs.items():
+        s = s.replace(k, str(v))
+    return s
+
+
+def _version_extra_args(data: dict, subs: dict) -> tuple:
+    """从版本 json 的 arguments 提取要追加的 JVM / 游戏参数（跳过启动器自己已拼的）。"""
+    args = data.get("arguments") or {}
+    jvm_out: list[str] = []
+    game_out: list[str] = []
+    for a in args.get("jvm") or []:
+        if not isinstance(a, str):
+            continue
+        if a in ("-cp", "-classpath") or "${classpath" in a:
+            continue
+        if a.startswith("-Djava.library.path") or a.startswith("-Dminecraft.launcher."):
+            continue
+        v = _sub_placeholder(a, subs)
+        if v not in jvm_out:
+            jvm_out.append(v)
+    skip = {"--username", "--version", "--gameDir", "--assetsDir", "--assetIndex",
+            "--uuid", "--accessToken", "--userType", "--versionType",
+            "--clientId", "--xuid",
+            "--quickPlayMultiplayer", "--quickPlaySingleplayer"}
+    glist = args.get("game") or []
+    i = 0
+    while i < len(glist):
+        g = glist[i]
+        if not isinstance(g, str):
+            i += 1
+            continue
+        if g in skip:
+            nxt = glist[i + 1] if i + 1 < len(glist) else None
+            i += 2 if isinstance(nxt, str) and not nxt.startswith("--") else 1
+            continue
+        v = _sub_placeholder(g, subs)
+        v = re.sub(r"\$\{[^}]+\}", "", v)
+        game_out.append(v)
+        i += 1
+    return jvm_out, game_out
+
+
 def launch(vid: str, username: str = "Steve", memory: int = 4096, jvm_extra: str = "") -> dict:
     java = pick_java((merge_version(vid).get("javaVersion", {}) or {}).get("majorVersion", 21))
     if not java:
         return {"ok": False, "error": "找不到 Java，请先在 Java 页安装一个"}
     data = merge_version(vid)
     vdir = mc_dir() / "versions" / vid
-    jar = vdir / f"{vid}.jar"
-    if not jar.exists():
-        parent = data.get("inheritsFrom")
-        jar = mc_dir() / "versions" / (parent or vid) / f"{parent or vid}.jar"
+    jar = version_jar_path(vid)
 
     classpath = []
     for lib in data.get("libraries", []):
         art = lib.get("downloads", {}).get("artifact")
-        if not art:
+        rel = art["path"] if art else lib_rel_path(lib)
+        if not rel:
             continue
         if "natives-" in lib.get("name", ""):
             continue  # 本地库只解压、不进 classpath
-        p = mc_dir() / "libraries" / art["path"]
+        p = mc_dir() / "libraries" / rel
         if p.exists():
             classpath.append(str(p))
     classpath.append(str(jar))
@@ -1336,6 +1613,36 @@ def launch(vid: str, username: str = "Steve", memory: int = 4096, jvm_extra: str
             "--assetsDir", str(assets), "--assetIndex", asset_index,
             "--uuid", play_uuid, "--accessToken", play_token, "--userType", user_type,
             "--versionType", "release"]
+    # 加载器/新版 json 里的额外 JVM 与游戏参数（如 Forge 的 --launchTarget）
+    try:
+        subs = {
+            "${natives_directory}": str(natives),
+            "${launcher_name}": "CityMinecraftIDE",
+            "${launcher_version}": APP_VERSION,
+            "${classpath}": cp,
+            "${classpath_separator}": ";",
+            "${library_directory}": str(mc_dir() / "libraries"),
+            "${version_name}": vid,
+            "${game_directory}": str(game_dir),
+            "${assets_root}": str(assets),
+            "${assets_index_name}": asset_index,
+            "${auth_player_name}": play_name,
+            "${auth_uuid}": play_uuid,
+            "${auth_access_token}": play_token,
+            "${auth_session}": play_token,
+            "${user_type}": user_type,
+            "${version_type}": "release",
+            "${clientid}": "",
+            "${auth_xuid}": "",
+        }
+        xjvm, xgame = _version_extra_args(data, subs)
+        if xjvm:
+            ci = cmd.index("-cp")
+            cmd[ci:ci] = xjvm
+        if xgame:
+            cmd.extend(xgame)
+    except Exception as exc:
+        log_line(f"加载器启动参数处理失败：{exc}")
     # 联机：直接连服务器
     _qp = (cfg().get("quick_play") or "").strip()
     if _qp:
@@ -1938,35 +2245,62 @@ def neoforge_versions(mc: str) -> list:
     return picked[:30]
 
 
+def _mc_for_loader(version: str) -> str:
+    """从 NeoForge 版本号（如 21.1.72）猜对应原版（1.21.1）。"""
+    try:
+        m = version_manifest()
+        cands = []
+        for v in m["versions"]:
+            vid = v["id"]
+            short = vid[2:] if vid.startswith("1.") else vid
+            if version == short or version.startswith(short + "."):
+                cands.append(vid)
+        if cands:
+            return max(cands, key=len)
+    except Exception:
+        pass
+    parts = version.split(".")
+    return "1." + ".".join(parts[:2]) if len(parts) >= 2 else version
+
+
 def install_neoforge(mc: str, version: str) -> dict:
-    set_progress(task=f"下载 NeoForge {version}", running=True, message="下载安装器", error=None, done=0, total=1)
-    vdir = mc_dir() / "versions" / f"neoforge-{version}"
-    vdir.mkdir(parents=True, exist_ok=True)
-    jar = vdir / f"neoforge-{version}-installer.jar"
-    url = f"https://maven.neoforged.net/releases/net/neoforged/neoforge/{version}/neoforge-{version}-installer.jar"
-    download(url, jar, "neoforge-installer.jar",
-             fallbacks=[f"https://bmclapi2.bangbang93.com/maven/net/neoforged/neoforge/{version}/neoforge-{version}-installer.jar"])
-    log_line(f"NeoForge 安装器已下载: {jar}")
-    set_progress(running=False, message="安装器已就绪", done=1, total=1)
-    return {"ok": True, "installer": str(jar), "version": f"neoforge-{version}"}
+    set_progress(task=f"安装 NeoForge {version}", running=True, message="检查基础版本", error=None, done=0, total=1)
+    try:
+        mc = mc or _mc_for_loader(version)
+        ensure_base_version(mc)
+        ensure_launcher_profiles()
+        vdir = mc_dir() / "versions" / f"neoforge-{version}"
+        vdir.mkdir(parents=True, exist_ok=True)
+        jar = vdir / f"neoforge-{version}-installer.jar"
+        if not jar.exists():
+            set_progress(message="下载 NeoForge 安装器")
+            urls = ordered(
+                f"https://maven.neoforged.net/releases/net/neoforged/neoforge/{version}/neoforge-{version}-installer.jar",
+                f"{BMCL}/maven/net/neoforged/neoforge/{version}/neoforge-{version}-installer.jar")
+            download(urls[0], jar, "neoforge-installer.jar", fallbacks=urls[1:])
+        log_line(f"NeoForge 安装器已下载: {jar}")
+        java = pick_java(21)
+        if not java:
+            raise RuntimeError("找不到可用的 Java（NeoForge 安装器需要 Java 21）")
+        set_progress(message="运行 NeoForge 安装器")
+        rc = _run_installer_java(java, jar, ["--installClient", str(mc_dir()), "--mirror", LOADER_MIRROR], "neoforge")
+        if rc != 0:
+            log_line("NeoForge 安装器镜像模式失败，改用官方源重试")
+            rc = _run_installer_java(java, jar, ["--installClient", str(mc_dir())], "neoforge")
+        if rc != 0:
+            raise RuntimeError(f"NeoForge 安装器失败（退出码 {rc}），请查看日志")
+        vid = _find_installed_version(mc, "neoforge") or f"neoforge-{version}"
+        log_line(f"NeoForge {version} 安装完成 -> {vid}")
+        set_progress(running=False, message="完成", done=1, total=1)
+        return {"ok": True, "versionId": vid, "installer": str(jar)}
+    except Exception as exc:
+        log_line(f"NeoForge 安装失败: {exc}")
+        set_progress(running=False, error=str(exc), message="失败")
+        return {"ok": False, "error": str(exc)}
 
 
 def run_neoforge_installer(version: str) -> dict:
-    jar = mc_dir() / "versions" / f"neoforge-{version}" / f"neoforge-{version}-installer.jar"
-    if not jar.exists():
-        return {"ok": False, "error": "安装器不存在，请先下载"}
-    java = pick_java(21)
-    if not java:
-        return {"ok": False, "error": "找不到可用的 Java"}
-    proc = subprocess.Popen([java, "-jar", str(jar), "--installClient", str(mc_dir())],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            encoding="utf-8", errors="ignore", cwd=str(ROOT))
-    def pump():
-        for line in proc.stdout:
-            log_line("[neoforge] " + line.rstrip())
-        log_line(f"[neoforge] 安装器退出码 {proc.wait()}")
-    threading.Thread(target=pump, daemon=True).start()
-    return {"ok": True}
+    return install_neoforge("", version)
 
 
 # --------------------------------------------------------------------------- modrinth
@@ -2281,7 +2615,17 @@ def install_modpack(pid: str, mc: str = "", slug: str = "") -> dict:
     written = ""
     if deps.get("fabric-loader"):
         try:
-            prof = http_json(f"https://meta.fabricmc.net/v2/versions/loader/{game}/{deps['fabric-loader']}/profile/json", timeout=25)
+            prof = None
+            last = None
+            for u in ordered(f"https://meta.fabricmc.net/v2/versions/loader/{game}/{deps['fabric-loader']}/profile/json",
+                             f"{BMCL}/fabric-meta/v2/versions/loader/{game}/{deps['fabric-loader']}/profile/json"):
+                try:
+                    prof = http_json(u, timeout=25)
+                    break
+                except Exception as exc:
+                    last = exc
+            if prof is None:
+                raise last or RuntimeError("no fabric profile")
             prof["id"] = pack_id
             (inst / f"{pack_id}.json").write_text(json.dumps(prof, indent=2), "utf-8")
             written = f"fabric-loader {deps['fabric-loader']}"
@@ -2301,8 +2645,8 @@ def install_modpack(pid: str, mc: str = "", slug: str = "") -> dict:
 
 # --------------------------------------------------------------------------- quilt / optifine / worlds
 QUILT_META = [
-    "https://meta.quiltmc.org/v3/versions/loader/{mc}",
     "https://bmclapi2.bangbang93.com/quilt-meta/v3/versions/loader/{mc}",
+    "https://meta.quiltmc.org/v3/versions/loader/{mc}",
 ]
 
 
@@ -2320,43 +2664,57 @@ def quilt_loaders(mc: str) -> list:
 
 
 def install_quilt(mc: str, loader: str) -> dict:
-    set_progress(task=f"安装 Quilt {loader}", running=True, message="获取配置", error=None, done=0, total=1)
-    prof = None
-    for base in ("https://meta.quiltmc.org/v3", "https://bmclapi2.bangbang93.com/quilt-meta/v3"):
-        try:
-            prof = http_json(f"{base}/versions/loader/{mc}/{loader}/profile/json", timeout=25)
-            break
-        except Exception:
-            continue
-    if not prof:
-        set_progress(running=False, error="拿不到 Quilt 配置")
-        return {"ok": False, "error": "拿不到 Quilt 配置"}
-    vid = prof.get("id") or f"quilt-loader-{loader}-{mc}"
-    prof["id"] = vid
-    vdir = mc_dir() / "versions" / vid
-    vdir.mkdir(parents=True, exist_ok=True)
-    (vdir / f"{vid}.json").write_text(json.dumps(prof, indent=2), "utf-8")
-    libs = prof.get("libraries", [])
-    for i, lib in enumerate(libs, 1):
-        name = lib.get("name", "")
-        parts = name.split(":")
-        if len(parts) < 3:
-            continue
-        group, artifact, version = parts[0], parts[1], parts[2]
-        rel = Path(*group.split(".")) / artifact / version / f"{artifact}-{version}.jar"
-        url = lib.get("url") or "https://maven.quiltmc.org/repository/release/"
-        if not url.endswith("/"):
-            url += "/"
-        target = mc_dir() / "libraries" / rel
-        if not target.exists():
+    set_progress(task=f"安装 Quilt {loader}", running=True, message="检查基础版本", error=None, done=0, total=1)
+    try:
+        ensure_base_version(mc)
+        set_progress(message="获取 Quilt 配置")
+        prof = None
+        last = None
+        for base in ordered("https://meta.quiltmc.org/v3", f"{BMCL}/quilt-meta/v3"):
             try:
-                download(url + rel.as_posix(), target, name)
+                prof = http_json(f"{base}/versions/loader/{mc}/{loader}/profile/json", timeout=25)
+                break
             except Exception as exc:
-                log_line(f"Quilt 依赖失败 {name}: {exc}")
-        set_progress(done=i, total=len(libs), message=f"Quilt 依赖 {i}/{len(libs)}")
-    set_progress(running=False, message="完成", done=1, total=1)
-    log_line(f"Quilt {loader} 安装完成 -> {vid}")
-    return {"ok": True, "versionId": vid}
+                last = exc
+                continue
+        if not prof:
+            raise RuntimeError(f"拿不到 Quilt 配置（可能该版本还没发布 Quilt）：{last}")
+        vid = prof.get("id") or f"quilt-loader-{loader}-{mc}"
+        prof["id"] = vid
+        vdir = mc_dir() / "versions" / vid
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / f"{vid}.json").write_text(json.dumps(prof, indent=2), "utf-8")
+        libs = prof.get("libraries", [])
+        failed = []
+        for i, lib in enumerate(libs, 1):
+            name = lib.get("name", "")
+            parts = name.split(":")
+            if len(parts) < 3:
+                continue
+            group, artifact, version = parts[0], parts[1], parts[2]
+            classifier = parts[3] if len(parts) > 3 else ""
+            rel = Path(*group.split(".")) / artifact / version / f"{artifact}-{version}{'-' + classifier if classifier else ''}.jar"
+            url = lib.get("url") or "https://maven.quiltmc.org/repository/release/"
+            if not url.endswith("/"):
+                url += "/"
+            target = mc_dir() / "libraries" / rel
+            if not target.exists():
+                urls = ordered(url + rel.as_posix(), f"{BMCL}/maven/{rel.as_posix()}")
+                try:
+                    download(urls[0], target, name, fallbacks=urls[1:])
+                except Exception as exc:
+                    log_line(f"Quilt 依赖失败 {name}: {exc}")
+                    failed.append(name)
+            set_progress(done=i, total=len(libs), message=f"Quilt 依赖 {i}/{len(libs)}")
+        if failed:
+            raise RuntimeError(f"Quilt 依赖有 {len(failed)} 个没下来（例如 {failed[0]}），请检查网络后重试")
+        set_progress(running=False, message="完成", done=1, total=1)
+        log_line(f"Quilt {loader} 安装完成 -> {vid}")
+        return {"ok": True, "versionId": vid}
+    except Exception as exc:
+        log_line(f"Quilt 安装失败: {exc}")
+        set_progress(running=False, error=str(exc), message="失败")
+        return {"ok": False, "error": str(exc)}
 
 
 def optifine_versions(mc: str) -> list:
@@ -2376,14 +2734,31 @@ def optifine_versions(mc: str) -> list:
 
 
 def install_optifine(mc: str, filename: str) -> dict:
-    set_progress(task=f"下载 OptiFine {filename}", running=True, message="下载中", error=None, done=0, total=1)
-    vdir = mc_dir() / "versions" / f"optifine-{mc}"
-    vdir.mkdir(parents=True, exist_ok=True)
-    jar = vdir / filename
-    download(f"https://bmclapi2.bangbang93.com/optifine/{mc}/{filename}", jar, filename)
-    set_progress(running=False, message="安装器已就绪", done=1, total=1)
-    log_line(f"OptiFine 已下载：{jar}")
-    return {"ok": True, "installer": str(jar)}
+    set_progress(task=f"安装 OptiFine {filename}", running=True, message="检查基础版本", error=None, done=0, total=1)
+    try:
+        ensure_base_version(mc)
+        set_progress(message="下载 OptiFine")
+        vdir = mc_dir() / "versions" / f"optifine-{mc}"
+        vdir.mkdir(parents=True, exist_ok=True)
+        jar = vdir / filename
+        if not jar.exists():
+            urls = ordered(f"https://optifine.net/downloadx?f={filename}&x=1",
+                           f"https://bmclapi2.bangbang93.com/optifine/{mc}/{filename}")
+            try:
+                download(urls[0], jar, filename, fallbacks=urls[1:])
+            except Exception:
+                # 官方直链不一定能用，固定走 BMCLAPI
+                download(f"https://bmclapi2.bangbang93.com/optifine/{mc}/{filename}", jar, filename)
+        log_line(f"OptiFine 已下载：{jar}")
+        res = run_optifine_installer(mc, filename)
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error") or "OptiFine 安装器启动失败")
+        set_progress(running=False, message="已打开 OptiFine 安装窗口，点 Install 完成", done=1, total=1)
+        return {"ok": True, "installer": str(jar)}
+    except Exception as exc:
+        log_line(f"OptiFine 安装失败: {exc}")
+        set_progress(running=False, error=str(exc), message="失败")
+        return {"ok": False, "error": str(exc)}
 
 
 def run_optifine_installer(mc: str, filename: str) -> dict:
@@ -2891,7 +3266,7 @@ def search_project(q: str, limit: int = 60) -> list:
 
 
 # --------------------------------------------------------------------------- update
-APP_VERSION = "1.2.4"
+APP_VERSION = "1.2.5"
 DEFAULT_UPDATE_REPO = "citybiome/city-minecraft-ide"
 DEFAULT_UPDATE_MIRROR = "citybiome-mcide/city-minecraft-ide"   # Gitee 国内镜像
 
@@ -4433,21 +4808,29 @@ def build_post(handler, path: str, body: dict) -> bool:
         handler._json(res)
         return True
     if path == "/api/loader/install" and body.get("type") == "quilt":
-        threading.Thread(target=install_quilt, args=(body.get("mc", ""), body.get("loader", "")), daemon=True).start()
-        handler._json({"ok": True})
+        if STATE["running"]:
+            handler._json({"ok": False, "error": "已有任务在进行"})
+        else:
+            start_task(install_quilt, body.get("mc", ""), body.get("loader", ""))
+            handler._json({"ok": True})
         return True
     if path == "/api/loader/install" and body.get("type") == "optifine":
         if body.get("run"):
             handler._json(run_optifine_installer(body.get("mc", ""), body.get("filename", "")))
+        elif STATE["running"]:
+            handler._json({"ok": False, "error": "已有任务在进行"})
         else:
-            threading.Thread(target=install_optifine, args=(body.get("mc", ""), body.get("filename", "")), daemon=True).start()
+            start_task(install_optifine, body.get("mc", ""), body.get("filename", ""))
             handler._json({"ok": True})
         return True
     if path == "/api/loader/install" and body.get("type") == "neoforge":
         if body.get("run"):
-            handler._json(run_neoforge_installer(body.get("version", "")))
+            start_task(run_neoforge_installer, body.get("version", ""))
+            handler._json({"ok": True})
+        elif STATE["running"]:
+            handler._json({"ok": False, "error": "已有任务在进行"})
         else:
-            threading.Thread(target=install_neoforge, args=(body.get("mc", ""), body.get("version", "")), daemon=True).start()
+            start_task(install_neoforge, body.get("mc", ""), body.get("version", ""))
             handler._json({"ok": True})
         return True
     if path == "/api/lessons/write":
@@ -4632,20 +5015,22 @@ class Handler(SimpleHTTPRequestHandler):
                 vid = body.get("id", "")
                 if STATE["running"]:
                     return self._json({"ok": False, "error": "已有任务在进行"})
-                threading.Thread(target=download_version, args=(vid, bool(body.get("assets"))), daemon=True).start()
+                start_task(download_version, vid, bool(body.get("assets")))
                 return self._json({"ok": True})
             if path == "/api/loader/install":
                 kind = body.get("type")
+                if STATE["running"]:
+                    return self._json({"ok": False, "error": "已有任务在进行"})
                 if kind == "fabric":
-                    threading.Thread(target=install_fabric, args=(body["mc"], body["loader"]), daemon=True).start()
+                    start_task(install_fabric, body["mc"], body["loader"])
                     return self._json({"ok": True})
                 if kind == "forge":
-                    if body.get("run"):
-                        return self._json(run_forge_installer(body["full"]))
-                    threading.Thread(target=install_forge, args=(body["mc"], body["full"]), daemon=True).start()
+                    start_task(install_forge, body["mc"], body["full"])
                     return self._json({"ok": True})
             if path == "/api/java/download":
-                threading.Thread(target=java_download, args=(int(body.get("major", 21)),), daemon=True).start()
+                if STATE["running"]:
+                    return self._json({"ok": False, "error": "已有任务在进行"})
+                start_task(java_download, int(body.get("major", 21)))
                 return self._json({"ok": True})
             if path == "/api/mods/check":
                 return self._json(check_mods(body.get("loader", "")))
