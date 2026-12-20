@@ -1254,3 +1254,8 @@ body.red ::-webkit-scrollbar-thumb:hover{background:#cc9660;background-clip:cont
 
 /* 元旦资源包开关放在启动按钮上方 */
 .launch-actions .ny-row{margin:0 0 10px}
+
+/* 加载器版本徽标 */
+.badge.loader{color:#8fd8c8;border-color:#24524a;background:#122a26}
+body.light .badge.loader{color:#1c7a68;border-color:#bfe3d9;background:#ecfaf6}
+body.red .badge.loader{color:#8a2a12;border-color:#f0c0b0;background:#fff1ea}
